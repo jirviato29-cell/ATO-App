@@ -470,6 +470,42 @@ def listar_ciclos(
     return ciclos
 
 
+TIPOS_JUSTIFICAN = ("vacaciones", "dia_extra")
+ESTADOS_JUSTIFICAN = ("tomada", "autorizada")
+
+
+def _vacaciones_del_ciclo(db: Session, claves, lunes: date, domingo: date) -> Dict[str, Dict[str, str]]:
+    """{nombre_englobado (MAYUSCULAS): {"YYYY-MM-DD": "vacaciones" | "dia_extra"}} para los dias del ciclo.
+
+    Periodos tipo vacaciones o dia_extra con estado tomada o autorizada (no solicitada ni rechazada).
+    La tabla vacaciones guarda la clave = nombre_englobado; se compara con UPPER(TRIM()).
+    Si dos periodos caen el mismo dia, gana el primero por fecha_inicio.
+    """
+    claves = {c for c in claves if c and not c.startswith("__solo__")}
+    if not claves:
+        return {}
+    periodos = (
+        db.query(models.Vacacion)
+        .filter(
+            func.upper(func.trim(models.Vacacion.clave)).in_(claves),
+            models.Vacacion.tipo.in_(TIPOS_JUSTIFICAN),
+            func.lower(func.trim(models.Vacacion.estado)).in_(ESTADOS_JUSTIFICAN),
+            models.Vacacion.fecha_inicio <= domingo,
+            models.Vacacion.fecha_fin >= lunes,
+        )
+        .order_by(models.Vacacion.fecha_inicio, models.Vacacion.id)
+        .all()
+    )
+    salida: Dict[str, Dict[str, str]] = {}
+    for v in periodos:
+        dias = salida.setdefault((v.clave or "").strip().upper(), {})
+        dia = max(v.fecha_inicio, lunes)
+        while dia <= min(v.fecha_fin, domingo):
+            dias.setdefault(dia.isoformat(), v.tipo)
+            dia += timedelta(days=1)
+    return salida
+
+
 @router.get("/acumulado-semanal", response_model=List[schemas.EmpleadoAcumuladoSemanal])
 def acumulado_semanal(
     ciclo: date = Query(...),
@@ -543,6 +579,10 @@ def acumulado_semanal(
             if clave:
                 descansos_por_grupo.setdefault(clave, set()).add(d.fecha.isoformat())
 
+        # ── Vacaciones y dias extra (tomada/autorizada) que tocan el ciclo, por nombre_englobado ──
+        # Solo se informan: el frontend (Acumulado semanal) decide como justificar cada dia.
+        vacaciones_por_grupo = _vacaciones_del_ciclo(db, grupos.keys(), lunes, domingo)
+
         resultado = []
         for emp in empleados:
             dias_emp = por_username.get(emp.username, {})
@@ -590,6 +630,7 @@ def acumulado_semanal(
                 sueldo_base=float(emp.sueldo_base) if emp.sueldo_base is not None else 0.0,
                 descansos=sorted(descansos_por_grupo.get(grupo_de.get(emp.id, ""), set())),
                 rol=getattr(emp.rol, "value", emp.rol),
+                vacaciones=vacaciones_por_grupo.get(grupo_de.get(emp.id, ""), {}),
             ))
 
         return resultado

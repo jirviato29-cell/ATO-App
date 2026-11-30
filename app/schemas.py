@@ -1255,6 +1255,9 @@ class EmpleadoAcumuladoSemanal(BaseModel):
     sueldo_base: Optional[float] = 0
     descansos: List[str] = []
     rol: Optional[str] = None
+    # Dias del ciclo con vacaciones o dia extra (tomada/autorizada) de su nombre_englobado:
+    # {"YYYY-MM-DD": "vacaciones" | "dia_extra"}. Lo usa Acumulado semanal para justificar.
+    vacaciones: Dict[str, str] = {}
 
 
 class JornadaUpsert(BaseModel):
