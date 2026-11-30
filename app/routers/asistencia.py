@@ -140,6 +140,48 @@ def _agrupar(
     return resultado
 
 
+def _entrada_abierta_en_otra_cuenta(db: Session, usuario: models.Usuario, fecha: date) -> Optional[str]:
+    """Modulo donde la MISMA persona tiene hoy una entrada sin salida en OTRA cuenta; None si no hay.
+
+    Persona = cuentas activas asesor/encargado con el mismo nombre_englobado (UPPER/TRIM), la misma
+    agrupacion que usa Acumulado semanal. Sin nombre_englobado no hay otras cuentas -> None.
+    Si la otra cuenta ya marco salida hoy, cuenta como cerrada (cambio de modulo permitido).
+    """
+    clave = (usuario.nombre_englobado or "").strip().upper()
+    if not clave:
+        return None
+    otras = (
+        db.query(models.Usuario)
+        .filter(
+            func.upper(func.trim(models.Usuario.nombre_englobado)) == clave,
+            models.Usuario.id != usuario.id,
+            models.Usuario.activo == True,  # noqa: E712
+            models.Usuario.rol.in_([models.RolEnum.asesor, models.RolEnum.encargado]),
+        )
+        .all()
+    )
+    if not otras:
+        return None
+    por_cuenta: Dict[int, set] = {}
+    entradas: Dict[int, models.Asistencia] = {}
+    for r in db.query(models.Asistencia).filter(
+        models.Asistencia.usuario_id.in_([o.id for o in otras]),
+        models.Asistencia.fecha == fecha,
+        models.Asistencia.tipo.in_(TIPOS_JORNADA),
+    ).all():
+        por_cuenta.setdefault(r.usuario_id, set()).add(r.tipo)
+        if r.tipo == "entrada":
+            entradas[r.usuario_id] = r
+    for o in sorted(otras, key=lambda o: o.id):
+        tipos = por_cuenta.get(o.id, set())
+        if "entrada" in tipos and "salida" not in tipos:
+            # Modulo donde marco esa entrada; si no viene, el de la cuenta
+            mod_id = entradas[o.id].modulo_id or o.modulo_id
+            mod = db.query(models.Modulo).filter(models.Modulo.id == mod_id).first() if mod_id else None
+            return (mod.nombre if mod and mod.nombre else None) or o.username
+    return None
+
+
 # ── Endpoints de asistencia ───────────────────────────────────────────────────
 
 @router.post("/check", response_model=schemas.AsistenciaResponse)
@@ -214,6 +256,19 @@ def check_asistencia(
             raise HTTPException(400, detail={
                 "codigo": "ENTRADA_DUPLICADA",
                 "mensaje": f"Ya tienes registrado tu CHECK-IN de hoy a las {_hora_mx_str(existente.hora)}. Si crees que es un error, reporta a administración.",
+            })
+        # Candado: la misma persona no puede tener entrada abierta en dos cuentas a la vez.
+        # Si la revision falla por cualquier motivo, se PERMITE el check-in (no debe tumbar la asistencia).
+        modulo_abierto = None
+        try:
+            modulo_abierto = _entrada_abierta_en_otra_cuenta(db, current_user, fecha_actual)
+        except Exception as e:
+            print(f"[asistencia] candado entrada omitido para {current_user.username}: {e}")
+            db.rollback()  # deja la sesion usable para el INSERT de la asistencia
+        if modulo_abierto:
+            raise HTTPException(409, detail={
+                "codigo": "ENTRADA_ABIERTA_OTRA_CUENTA",
+                "mensaje": f"Ya tienes entrada abierta en {modulo_abierto}. Marca tu salida ahí primero.",
             })
     elif body.tipo == "salida":
         entrada_hoy = db.query(models.Asistencia).filter(
