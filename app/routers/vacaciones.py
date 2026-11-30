@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -1705,6 +1705,8 @@ def eliminar_vacacion(
 
 # ------------------- Tomadas y constancia PDF (solo admin, solo lectura) -------------------
 ESTADOS_TOMADAS = ("tomada", "autorizada")
+# Periodos cargados antes de que el sistema pidiera vacaciones (no salen por defecto en Tomadas)
+ORIGENES_ANTERIORES = ("excel", "historial")
 
 
 class TomadaResponse(BaseModel):
@@ -1746,19 +1748,27 @@ def _modulos_de(cuentas: List[models.Usuario]) -> List[str]:
 
 @router.get("/tomadas", response_model=List[TomadaResponse])
 def listar_tomadas(
+    incluir_anteriores: bool = False,
     db: Session = Depends(get_db),
     _admin: models.Usuario = Depends(solo_admin),
 ):
-    """Vacaciones y dias extra tomados o autorizados, mas recientes primero."""
-    vacaciones = (
-        db.query(models.Vacacion)
-        .filter(
-            models.Vacacion.tipo.in_(TIPOS_CON_APROBACION),
-            func.lower(func.trim(models.Vacacion.estado)).in_(ESTADOS_TOMADAS),
-        )
-        .order_by(models.Vacacion.fecha_inicio.desc(), models.Vacacion.id.desc())
-        .all()
+    """Vacaciones y dias extra tomados o autorizados, mas recientes primero.
+
+    Por defecto solo lo pedido por el sistema (origen distinto de excel e historial; un origen
+    vacio cuenta como del sistema). incluir_anteriores=true agrega lo cargado de Excel/historial.
+    """
+    query = db.query(models.Vacacion).filter(
+        models.Vacacion.tipo.in_(TIPOS_CON_APROBACION),
+        func.lower(func.trim(models.Vacacion.estado)).in_(ESTADOS_TOMADAS),
     )
+    if not incluir_anteriores:
+        query = query.filter(
+            or_(
+                models.Vacacion.origen.is_(None),
+                func.lower(func.trim(models.Vacacion.origen)).notin_(ORIGENES_ANTERIORES),
+            )
+        )
+    vacaciones = query.order_by(models.Vacacion.fecha_inicio.desc(), models.Vacacion.id.desc()).all()
     claves = {_normalizar(v.clave) for v in vacaciones}
     cuentas = _cuentas_por_clave(db, claves)
     nombres = _nombres_por_clave(db, claves)
