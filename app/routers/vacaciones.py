@@ -1701,3 +1701,195 @@ def eliminar_vacacion(
     db.delete(vacacion)
     db.commit()
     return {"ok": True}
+
+
+# ------------------- Tomadas y constancia PDF (solo admin, solo lectura) -------------------
+ESTADOS_TOMADAS = ("tomada", "autorizada")
+
+
+class TomadaResponse(BaseModel):
+    id: int
+    clave: str
+    nombre_completo: Optional[str] = None
+    modulos: List[str] = []
+    tipo: Optional[str] = None
+    fecha_inicio: date
+    fecha_fin: date
+    dias: Optional[float] = None
+    estado: Optional[str] = None
+
+
+def _nombres_por_clave(db: Session, claves: Iterable[str]) -> Dict[str, str]:
+    # Las cuentas activas van al final para que su nombre gane sobre las dadas de baja
+    claves = {c for c in claves if c}
+    if not claves:
+        return {}
+    clave_usuario = _clave_columna(models.Usuario.nombre_englobado)
+    filas = (
+        db.query(clave_usuario.label("clave"), models.Usuario.nombre_completo)
+        .filter(clave_usuario.in_(claves))
+        .order_by(models.Usuario.activo.is_(True), models.Usuario.id.desc())
+        .all()
+    )
+    return {f.clave: (f.nombre_completo or "").strip() for f in filas if (f.nombre_completo or "").strip()}
+
+
+def _modulos_de(cuentas: List[models.Usuario]) -> List[str]:
+    # La principal primero
+    principal = _principal(cuentas)
+    modulos: List[str] = []
+    for c in sorted(cuentas, key=lambda c: c is not principal):
+        if c.modulo and c.modulo.nombre and c.modulo.nombre not in modulos:
+            modulos.append(c.modulo.nombre)
+    return modulos
+
+
+@router.get("/tomadas", response_model=List[TomadaResponse])
+def listar_tomadas(
+    db: Session = Depends(get_db),
+    _admin: models.Usuario = Depends(solo_admin),
+):
+    """Vacaciones y dias extra tomados o autorizados, mas recientes primero."""
+    vacaciones = (
+        db.query(models.Vacacion)
+        .filter(
+            models.Vacacion.tipo.in_(TIPOS_CON_APROBACION),
+            func.lower(func.trim(models.Vacacion.estado)).in_(ESTADOS_TOMADAS),
+        )
+        .order_by(models.Vacacion.fecha_inicio.desc(), models.Vacacion.id.desc())
+        .all()
+    )
+    claves = {_normalizar(v.clave) for v in vacaciones}
+    cuentas = _cuentas_por_clave(db, claves)
+    nombres = _nombres_por_clave(db, claves)
+    return [
+        {
+            "id": v.id,
+            "clave": _normalizar(v.clave),
+            "nombre_completo": nombres.get(_normalizar(v.clave)),
+            "modulos": _modulos_de(cuentas.get(_normalizar(v.clave), [])),
+            "tipo": v.tipo,
+            "fecha_inicio": v.fecha_inicio,
+            "fecha_fin": v.fecha_fin,
+            "dias": float(v.dias) if v.dias is not None else None,
+            "estado": _estado(v),
+        }
+        for v in vacaciones
+    ]
+
+
+def _fecha_regreso(fin: date, horario) -> date:
+    # Primer dia despues del periodo que la persona trabaja segun su horario;
+    # sin horario capturado, el dia siguiente.
+    trabaja = set()
+    if isinstance(horario, list):
+        trabaja = {
+            _sin_acentos(str(d.get("dia", "")))
+            for d in horario
+            if isinstance(d, dict) and not d.get("descanso") and d.get("entrada") and d.get("salida")
+        }
+    nombres = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
+    dia = fin + timedelta(days=1)
+    if not trabaja:
+        return dia
+    for _ in range(7):
+        if nombres[dia.weekday()] in trabaja:
+            return dia
+        dia += timedelta(days=1)
+    return fin + timedelta(days=1)
+
+
+def datos_constancia(db: Session, v: models.Vacacion) -> dict:
+    """Todo lo que lleva la constancia PDF de un periodo (vacaciones o dia extra)."""
+    clave = _normalizar(v.clave)
+    cuentas = _cuentas_por_clave(db, [clave]).get(clave, [])
+    principal = _principal(cuentas)
+    nombres = _nombres_por_clave(db, [clave])
+    ingreso = principal.fecha_ingreso if principal else None
+    dias = float(v.dias or 0)
+
+    # Quien cubrio: por dia (solo si hubo personas distintas) o una persona para todo el periodo
+    filas_cubre = cubre_por_dia.dias_de_una(db, v.id)
+    claves_cubre = {_normalizar(f.cubre_clave) for f in filas_cubre} | {_normalizar(v.cubre_clave)}
+    nombres_cubre = _nombres_por_clave(db, claves_cubre)
+
+    def quien(c: Optional[str]) -> str:
+        c = _normalizar(c)
+        return f"{nombres_cubre.get(c, c)} ({c})" if c else "Nadie"
+
+    if filas_cubre:
+        cubre = [f"{f.fecha.strftime('%d/%m/%Y')}: {quien(f.cubre_clave)}" for f in filas_cubre]
+    elif _normalizar(v.cubre_clave):
+        cubre = [quien(v.cubre_clave)]
+    else:
+        cubre = []
+
+    datos = {
+        "folio": v.id,
+        "tipo": v.tipo,
+        "clave": clave,
+        "nombre": nombres.get(clave),
+        "modulos": _modulos_de(cuentas),
+        "fecha_ingreso": ingreso,
+        "antiguedad": _anios_cumplidos(ingreso, v.fecha_inicio) if ingreso else None,
+        "fecha_inicio": v.fecha_inicio,
+        "fecha_fin": v.fecha_fin,
+        "dias": dias,
+        "regreso": _fecha_regreso(v.fecha_fin, principal.horario_semanal if principal else None),
+        "cubre": cubre,
+        "sin_ingreso": ingreso is None,
+        "origen": [],
+        "quedan": [],
+        "impreso": datetime.now(ZONA_MX),
+    }
+    if v.tipo != "vacaciones" or ingreso is None:
+        return datos
+
+    # Mismo reparto FIFO del saldo, pero solo con lo firme hasta ESTE periodo (inclusive):
+    # asi se ve de que año salieron sus dias y lo que le quedaba justo despues.
+    def orden(p):
+        return (p.fecha_inicio, p.id or 0)
+
+    hasta = orden(v)
+    periodos = [
+        p for p in _periodos_saldo(db, [clave]).get(clave, [])
+        if orden(p) <= hasta and (p.tipo == "descuento" or _estado(p) in ("autorizada", "tomada"))
+    ]
+    if all(p.id != v.id for p in periodos):
+        periodos.append(v)  # p. ej. estado con mayusculas o espacios raros
+    reparto = _Reparto(principal, periodos)
+    cumplidos = _anios_cumplidos(ingreso, v.fecha_inicio)
+    for n in sorted(reparto.anios):
+        a = reparto.anios[n]
+        if a["periodos"].get(v.id):
+            datos["origen"].append(
+                {"anio": n, "dias": a["periodos"][v.id], "caduca": a["caduca"], "adelanto": n > cumplidos}
+            )
+    vigentes = {id(a) for a in reparto.vigentes(v.fecha_inicio)}
+    datos["quedan"] = [
+        {"anio": n, "dias": max(a["restante"], 0.0), "caduca": a["caduca"]}
+        for n, a in sorted(reparto.anios.items())
+        if id(a) in vigentes
+    ]
+    return datos
+
+
+@router.get("/{vacacion_id}/constancia")
+def constancia_pdf(
+    vacacion_id: int,
+    db: Session = Depends(get_db),
+    _admin: models.Usuario = Depends(solo_admin),
+):
+    from fastapi.responses import Response
+    from app.constancia_vacaciones import generar_pdf
+
+    v = _obtener_vacacion(db, vacacion_id)
+    if v.tipo not in TIPOS_CON_APROBACION or _estado(v) not in ESTADOS_TOMADAS:
+        raise HTTPException(status_code=400, detail="Solo hay constancia de vacaciones o días extra tomados o autorizados")
+    pdf = generar_pdf(datos_constancia(db, v))
+    nombre = f"constancia_{_normalizar(v.clave)}_{v.id}.pdf"
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{nombre}"'},
+    )
