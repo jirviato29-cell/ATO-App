@@ -982,6 +982,12 @@ def asistencia_anomalias(
     menos_de_una_hora = []
     canonicos: set[int] = set()
 
+    # Personas con vacaciones o dia extra (tomada/autorizada) ese dia: misma regla que Acumulado
+    # semanal (_vacaciones_del_ciclo, por nombre_englobado). No salen como "Sin movimiento".
+    justificadas = _vacaciones_del_ciclo(
+        db, {(c or "").strip().upper() for c in orden if not c.startswith("id:")}, fecha, fecha
+    )
+
     for clave in orden:
         cuentas = personas[clave]
         cuenta_canonica = min(cuentas, key=lambda c: c.id)
@@ -1046,7 +1052,7 @@ def asistencia_anomalias(
             falta_checkout.append({**base, "entrada": mejor_entrada.hora})
         elif mejor_salida and not mejor_entrada:
             falta_checkin.append({**base, "salida": mejor_salida.hora})
-        else:
+        elif not justificadas.get((clave or "").strip().upper()):
             sin_movimiento.append(base)
 
     # Justificaciones ya guardadas de esa fecha, cruzando por el usuario_id canónico.
