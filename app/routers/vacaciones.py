@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -1704,7 +1704,17 @@ def eliminar_vacacion(
 
 
 # ------------------- Tomadas y constancia PDF (solo admin, solo lectura) -------------------
-ESTADOS_TOMADAS = ("tomada", "autorizada")
+def _filtro_disfrutados(hoy: date):
+    # Ya disfrutado: tomada, o autorizada que ya termino (fecha_fin antes de hoy, hora de Mexico)
+    estado = func.lower(func.trim(models.Vacacion.estado))
+    return or_(estado == "tomada", and_(estado == "autorizada", models.Vacacion.fecha_fin < hoy))
+
+
+def _disfrutado(v: models.Vacacion, hoy: date) -> bool:
+    # Misma regla que _filtro_disfrutados, para un periodo ya cargado
+    return _estado(v) == "tomada" or (_estado(v) == "autorizada" and v.fecha_fin < hoy)
+
+
 # Periodos cargados antes de que el sistema pidiera vacaciones (no salen por defecto en Tomadas)
 ORIGENES_ANTERIORES = ("excel", "historial")
 
@@ -1752,14 +1762,15 @@ def listar_tomadas(
     db: Session = Depends(get_db),
     _admin: models.Usuario = Depends(solo_admin),
 ):
-    """Vacaciones y dias extra tomados o autorizados, mas recientes primero.
+    """Vacaciones y dias extra ya disfrutados (tomada, o autorizada con fecha_fin antes de hoy),
+    mas recientes primero. Una autorizada que ya paso se manda como "tomada".
 
     Por defecto solo lo pedido por el sistema (origen distinto de excel e historial; un origen
     vacio cuenta como del sistema). incluir_anteriores=true agrega lo cargado de Excel/historial.
     """
     query = db.query(models.Vacacion).filter(
         models.Vacacion.tipo.in_(TIPOS_CON_APROBACION),
-        func.lower(func.trim(models.Vacacion.estado)).in_(ESTADOS_TOMADAS),
+        _filtro_disfrutados(datetime.now(ZONA_MX).date()),
     )
     if not incluir_anteriores:
         query = query.filter(
@@ -1782,7 +1793,8 @@ def listar_tomadas(
             "fecha_inicio": v.fecha_inicio,
             "fecha_fin": v.fecha_fin,
             "dias": float(v.dias) if v.dias is not None else None,
-            "estado": _estado(v),
+            # Todo lo de esta lista ya se disfruto
+            "estado": "tomada",
         }
         for v in vacaciones
     ]
@@ -1894,8 +1906,8 @@ def constancia_pdf(
     from app.constancia_vacaciones import generar_pdf
 
     v = _obtener_vacacion(db, vacacion_id)
-    if v.tipo not in TIPOS_CON_APROBACION or _estado(v) not in ESTADOS_TOMADAS:
-        raise HTTPException(status_code=400, detail="Solo hay constancia de vacaciones o días extra tomados o autorizados")
+    if v.tipo not in TIPOS_CON_APROBACION or not _disfrutado(v, datetime.now(ZONA_MX).date()):
+        raise HTTPException(status_code=400, detail="Aún no se disfruta")
     pdf = generar_pdf(datos_constancia(db, v))
     nombre = f"constancia_{_normalizar(v.clave)}_{v.id}.pdf"
     return Response(
