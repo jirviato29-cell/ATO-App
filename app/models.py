@@ -53,6 +53,8 @@ class Usuario(Base):
     whatsapp = Column(String(15), nullable=True)
     talla = Column(String(10), nullable=True)
     foto_url = Column(Text, nullable=True)
+    # MENSAJES: canal que atiende (null, 'cadenas' o 'rh'). Columna hecha a mano en Supabase.
+    canal_chat = Column(String(20), nullable=True)
 
     tienda = relationship("Tienda", backref="usuarios")
 
@@ -1028,6 +1030,11 @@ class Mensaje(BaseManual):
     lote = Column(Uuid(as_uuid=False))  # mismo valor en los renglones de un "a todos"
     creado_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     leido_at = Column(DateTime(timezone=True))  # lo leyó el otro lado
+    # Canal del chat (operaciones / cadenas / rh). Columnas hechas a mano en Supabase.
+    canal = Column(String(20), nullable=False, server_default="operaciones", default="operaciones")
+    archivo_url = Column(Text)  # SOLO la ruta dentro del bucket privado mensajes-archivos
+    archivo_nombre = Column(String(255))
+    archivo_tipo = Column(String(100))
 
 
 class VacacionCubre(BaseManual):

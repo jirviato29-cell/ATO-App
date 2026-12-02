@@ -4,12 +4,20 @@ Tablas hechas a mano en Supabase (avisos, mensajes); sus modelos viven en BaseMa
 fuera del create_all. Solo entran admin y quien tenga acceso (hoy, el piloto de
 Mi Perfil; ver app/avisos.py). La clave del empleado SIEMPRE sale del token.
 La bandeja de administración es compartida: lo que lee un admin queda leído para todos.
-"""
-import uuid
-from datetime import datetime, timezone
-from typing import List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+Canales (tipo WhatsApp): cada empleado tiene un hilo por canal. 'operaciones' lo atiende
+administración (los endpoints de siempre usan solo ese canal); 'cadenas' y 'rh' los atiende
+el usuario con usuarios.canal_chat igual al canal. Los mensajes pueden llevar una foto o PDF
+en el bucket privado mensajes-archivos (se guarda la ruta; se regresa URL firmada de 1 hora).
+"""
+import logging
+import os
+import uuid
+from datetime import datetime
+from typing import List, Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import false, func, or_, select, true
 from sqlalchemy.orm import Session
@@ -22,6 +30,28 @@ from app.config import get_current_user
 from app.database import get_db
 
 router = APIRouter()
+log = logging.getLogger(__name__)
+
+ZONA_MX = ZoneInfo("America/Mexico_City")
+
+# Canales fijos del chat: clave -> etiqueta que ve el empleado
+CANAL_DEFECTO = "operaciones"
+CANALES = {
+    "operaciones": "Gerente de Operaciones y Comisiones",  # lo atiende rol admin
+    "cadenas": "Eli · Gerente de Cadenas",                  # usuarios.canal_chat = 'cadenas'
+    "rh": "Evelyn · Recursos Humanos",                      # usuarios.canal_chat = 'rh'
+}
+
+# Archivos adjuntos (bucket privado; mismos límites que el bucket)
+BUCKET_ARCHIVOS = "mensajes-archivos"
+ARCHIVO_MAXIMO = 5 * 1024 * 1024
+URL_FIRMADA_SEGUNDOS = 3600
+TIPOS_ARCHIVO = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/pdf": "pdf",
+}
 
 LIMITE_DEFECTO = 30
 LIMITE_MAXIMO = 100
@@ -43,6 +73,53 @@ def solo_admin_mensajes(usuario: models.Usuario = Depends(usuario_mensajes)) -> 
     return usuario
 
 
+def canal_que_atiende(usuario: models.Usuario) -> Optional[str]:
+    # Solo 'cadenas' o 'rh' (operaciones es de admin); otro valor = no atiende nada
+    canal = (getattr(usuario, "canal_chat", None) or "").strip().lower()
+    return canal if canal in CANALES and canal != CANAL_DEFECTO else None
+
+
+def usuario_mensajes_o_atiende(
+    usuario: models.Usuario = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> models.Usuario:
+    # Quien atiende un canal pasa aunque no esté en el piloto ni en los grupos
+    if canal_que_atiende(usuario) or tiene_mensajes(usuario, db):
+        return usuario
+    raise HTTPException(status_code=403, detail="MENSAJES todavía no está disponible para tu usuario")
+
+
+def usuario_atiende(usuario: models.Usuario = Depends(get_current_user)) -> models.Usuario:
+    if es_admin(usuario) or canal_que_atiende(usuario):
+        return usuario
+    raise HTTPException(status_code=403, detail="No atiendes ningún canal de mensajes")
+
+
+def canal_de_atencion(usuario: models.Usuario, canal: Optional[str]) -> str:
+    """Admin: operaciones por defecto y puede consultar cualquier canal.
+    Quien tiene canal_chat: SOLO el suyo; cualquier otro -> 403. Los demás -> 403."""
+    pedido = (canal or "").strip().lower() or None
+    if pedido is not None and pedido not in CANALES:
+        raise HTTPException(status_code=400, detail="Ese canal no existe")
+    if es_admin(usuario):
+        return pedido or CANAL_DEFECTO
+    propio = canal_que_atiende(usuario)
+    if propio is None:
+        raise HTTPException(status_code=403, detail="No atiendes ningún canal de mensajes")
+    if pedido is not None and pedido != propio:
+        raise HTTPException(status_code=403, detail="Solo puedes atender tu canal")
+    return propio
+
+
+def canal_de_empleado(usuario: models.Usuario, canal: Optional[str]) -> str:
+    pedido = (canal or "").strip().lower() or CANAL_DEFECTO
+    if pedido not in CANALES:
+        raise HTTPException(status_code=400, detail="Ese canal no existe")
+    if pedido == canal_que_atiende(usuario):
+        raise HTTPException(status_code=403, detail="Este canal lo atiendes tú; usa la bandeja de atención")
+    return pedido
+
+
 def solo_empleado_mensajes(usuario: models.Usuario = Depends(usuario_mensajes)) -> models.Usuario:
     if es_admin(usuario):
         raise HTTPException(status_code=403, detail="Administración usa /mensajes/conversaciones")
@@ -59,6 +136,8 @@ class NoLeidosResponse(BaseModel):
     total: int
     # Solo RH y encargados: solicitudes donde les falta marcar su columna (null = no revisa)
     por_revisar: Optional[int] = None
+    # Solo quien atiende un canal (canal_chat): mensajes de empleados sin leer en su canal
+    canal_atiende: Optional[int] = None
 
 
 class CoberturaAviso(BaseModel):
@@ -87,6 +166,13 @@ class MensajeResponse(BaseModel):
     texto: str
     creado_at: Optional[datetime] = None
     leido_at: Optional[datetime] = None
+    # Agregados con los canales (los de arriba no cambian)
+    canal: str = CANAL_DEFECTO
+    canal_etiqueta: str = CANALES[CANAL_DEFECTO]
+    autor_nombre: Optional[str] = None
+    archivo_url: Optional[str] = None  # URL firmada (1 hora); null = mensaje sin archivo
+    archivo_nombre: Optional[str] = None
+    archivo_tipo: Optional[str] = None
 
 
 class ConversacionResponse(BaseModel):
@@ -99,6 +185,10 @@ class ConversacionResponse(BaseModel):
     # Si el último es de administración: cuándo lo abrió la persona (null = no lo ha visto)
     ultimo_leido_at: Optional[datetime] = None
     no_leidos: int
+    # Agregados con los canales
+    canal: str = CANAL_DEFECTO
+    canal_etiqueta: str = CANALES[CANAL_DEFECTO]
+    ultimo_archivo_tipo: Optional[str] = None
 
 
 class MensajeCrear(BaseModel):
@@ -118,7 +208,8 @@ def _texto_limpio(body: MensajeCrear) -> str:
 
 
 def _ahora() -> datetime:
-    return datetime.now(timezone.utc)
+    # Hora de México CON zona: las columnas son timestamptz y así se guarda el instante correcto
+    return datetime.now(ZONA_MX)
 
 
 # ------------------------------- contador -------------------------------
@@ -127,13 +218,26 @@ def _ahora() -> datetime:
 @router.get("/no-leidos", response_model=NoLeidosResponse, response_model_exclude_none=True)
 def no_leidos(
     db: Session = Depends(get_db),
-    usuario: models.Usuario = Depends(usuario_mensajes),
+    usuario: models.Usuario = Depends(usuario_mensajes_o_atiende),
 ):
+    M = models.Mensaje
+    propio = canal_que_atiende(usuario)
+    canal_atiende = None
+    if propio:
+        canal_atiende = int(
+            db.query(func.count(M.id))
+            .filter(M.canal == propio, M.de_admin == false(), M.leido_at.is_(None))
+            .scalar() or 0
+        )
+        if not tiene_mensajes(usuario, db):
+            # Solo atiende su canal: sin avisos ni conversación propia
+            return {"avisos": 0, "mensajes": 0, "total": 0, "canal_atiende": canal_atiende}
     # Una sola consulta con dos COUNT sobre los índices parciales WHERE leido_at IS NULL
-    A, M = models.Aviso, models.Mensaje
+    A = models.Aviso
     if es_admin(usuario):
         filtro_avisos = A.para_clave.is_(None)
-        filtro_mensajes = M.de_admin == false()
+        # La bandeja de administración es solo el canal operaciones
+        filtro_mensajes = (M.de_admin == false()) & (M.canal == CANAL_DEFECTO)
     else:
         clave = clave_de(usuario)
         filtro_avisos = A.para_clave == clave
@@ -146,6 +250,8 @@ def no_leidos(
     ).one()
     avisos, mensajes = int(fila[0] or 0), int(fila[1] or 0)
     respuesta = {"avisos": avisos, "mensajes": mensajes, "total": avisos + mensajes}
+    if canal_atiende is not None:
+        respuesta["canal_atiende"] = canal_atiende
     if not es_admin(usuario):
         alcance = permisos_vacaciones.alcance(db, usuario)
         if alcance.es_revisor:
@@ -286,20 +392,82 @@ def eliminar_aviso(
 
 # ------------------------------- mensajes -------------------------------
 
-def _autores(db: Session, filas: List[models.Mensaje]) -> dict:
+class Autores(dict):
+    """usuarios.id -> clave corta (como siempre); .nombres: usuarios.id -> nombre completo."""
+
+    def __init__(self):
+        super().__init__()
+        self.nombres: dict = {}
+
+
+def _autores(db: Session, filas: List[models.Mensaje]) -> Autores:
+    autores = Autores()
     ids = {m.autor_id for m in filas}
     if not ids:
-        return {}
+        return autores
     usuarios = (
-        db.query(models.Usuario.id, models.Usuario.nombre_englobado, models.Usuario.username)
+        db.query(models.Usuario.id, models.Usuario.nombre_englobado, models.Usuario.username,
+                 models.Usuario.nombre_completo)
         .filter(models.Usuario.id.in_(ids))
         .all()
     )
-    return {u.id: (u.nombre_englobado or "").strip() or u.username for u in usuarios}
+    for u in usuarios:
+        corto = (u.nombre_englobado or "").strip() or u.username
+        autores[u.id] = corto
+        autores.nombres[u.id] = (u.nombre_completo or "").strip() or corto
+    return autores
 
 
-def _serializar(m: models.Mensaje, autores: dict, para_empleado: bool) -> dict:
-    autor = "Administración" if (para_empleado and m.de_admin) else autores.get(m.autor_id, "")
+def _supabase_admin():
+    # Mismo cliente que las fotos de asistencia (app/routers/asistencia.py)
+    from supabase import create_client
+
+    url = os.getenv("SUPABASE_URL", "")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not url or not key:
+        raise HTTPException(500, "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY no configurados")
+    return create_client(url, key)
+
+
+def _urls_firmadas(filas: List[models.Mensaje]) -> dict:
+    """ruta -> URL firmada de 1 hora. Si Storage falla, el mensaje sale sin URL (no truena la lista)."""
+    rutas = sorted({m.archivo_url for m in filas if m.archivo_url})
+    if not rutas:
+        return {}
+    try:
+        bucket = _supabase_admin().storage.from_(BUCKET_ARCHIVOS)
+    except Exception:
+        log.exception("[mensajes] Sin cliente de Storage para firmar archivos")
+        return {}
+    salida = {}
+    try:
+        for f in bucket.create_signed_urls(rutas, URL_FIRMADA_SEGUNDOS) or []:
+            url = f.get("signedURL") or f.get("signedUrl")
+            if f.get("path") and url and not f.get("error"):
+                salida[f["path"]] = url
+    except Exception:
+        # La librería truena todo el lote si falta un archivo: se firman uno por uno
+        log.exception("[mensajes] Falló la firma en lote; se firman uno por uno")
+        for ruta in rutas:
+            try:
+                r = bucket.create_signed_url(ruta, URL_FIRMADA_SEGUNDOS)
+                url = r.get("signedURL") or r.get("signedUrl")
+                if url:
+                    salida[ruta] = url
+            except Exception:
+                log.warning("[mensajes] No se pudo firmar %s", ruta)
+    return salida
+
+
+def _serializar(m: models.Mensaje, autores: dict, para_empleado: bool, urls: Optional[dict] = None) -> dict:
+    canal = m.canal or CANAL_DEFECTO
+    if para_empleado and m.de_admin:
+        # El empleado ve la etiqueta del canal: "Gerente de Operaciones y Comisiones", "Eli · ...", "Evelyn · ..."
+        autor = CANALES.get(canal, CANALES[CANAL_DEFECTO])
+    else:
+        autor = autores.get(m.autor_id, "")
+    nombres = getattr(autores, "nombres", {})
+    ruta = m.archivo_url
     return {
         "id": m.id,
         "clave": m.clave,
@@ -308,15 +476,30 @@ def _serializar(m: models.Mensaje, autores: dict, para_empleado: bool) -> dict:
         "texto": m.texto,
         "creado_at": m.creado_at,
         "leido_at": m.leido_at,
+        "canal": canal,
+        "canal_etiqueta": CANALES.get(canal, canal),
+        "autor_nombre": nombres.get(m.autor_id) or autores.get(m.autor_id) or None,
+        "archivo_url": (urls or {}).get(ruta) if ruta else None,
+        "archivo_nombre": m.archivo_nombre if ruta else None,
+        "archivo_tipo": m.archivo_tipo if ruta else None,
     }
 
 
-def _conversacion(db: Session, clave: str, antes_de: Optional[int], limite: int, lee_admin: bool) -> List[models.Mensaje]:
-    # Al abrir se marcan leídos los mensajes del OTRO lado
+def _serializar_lista(db: Session, filas: List[models.Mensaje], para_empleado: bool) -> List[dict]:
+    autores = _autores(db, filas)
+    urls = _urls_firmadas(filas)
+    return [_serializar(m, autores, para_empleado, urls) for m in filas]
+
+
+def _conversacion(
+    db: Session, clave: str, antes_de: Optional[int], limite: int, lee_admin: bool, canal: str = CANAL_DEFECTO,
+) -> List[models.Mensaje]:
+    # Al abrir se marcan leídos los mensajes del OTRO lado, solo en ese canal
     marcadas = (
         db.query(models.Mensaje)
         .filter(
             models.Mensaje.clave == clave,
+            models.Mensaje.canal == canal,
             models.Mensaje.de_admin == (false() if lee_admin else true()),
             models.Mensaje.leido_at.is_(None),
         )
@@ -324,7 +507,7 @@ def _conversacion(db: Session, clave: str, antes_de: Optional[int], limite: int,
     )
     if marcadas:
         db.commit()
-    q = db.query(models.Mensaje).filter(models.Mensaje.clave == clave)
+    q = db.query(models.Mensaje).filter(models.Mensaje.clave == clave, models.Mensaje.canal == canal)
     if antes_de is not None:
         q = q.filter(models.Mensaje.id < antes_de)
     # Los más recientes, devueltos del más viejo al más nuevo (orden de chat)
@@ -353,11 +536,7 @@ def _nombres(db: Session, claves: set) -> dict:
     return nombres
 
 
-@router.get("/conversaciones", response_model=List[ConversacionResponse])
-def listar_conversaciones(
-    db: Session = Depends(get_db),
-    _admin: models.Usuario = Depends(solo_admin_mensajes),
-):
+def _resumen_conversaciones(db: Session, canal: str) -> List[dict]:
     M = models.Mensaje
     resumen = (
         db.query(
@@ -365,6 +544,7 @@ def listar_conversaciones(
             func.max(M.id),
             func.count(M.id).filter(M.de_admin == false(), M.leido_at.is_(None)),
         )
+        .filter(M.canal == canal)
         .group_by(M.clave)
         .all()
     )
@@ -386,10 +566,21 @@ def listar_conversaciones(
             "ultimo_de_admin": ultimo.de_admin if ultimo else None,
             "ultimo_leido_at": ultimo.leido_at if ultimo and ultimo.de_admin else None,
             "no_leidos": sin_leer,
+            "canal": canal,
+            "canal_etiqueta": CANALES[canal],
+            "ultimo_archivo_tipo": ultimo.archivo_tipo if ultimo and ultimo.archivo_url else None,
         })
     # Primero lo que tiene pendiente, luego lo más reciente, luego por clave
     filas.sort(key=lambda f: (f["no_leidos"] == 0, -(f["ultimo_at"].timestamp() if f["ultimo_at"] else 0), f["clave"]))
     return filas
+
+
+@router.get("/conversaciones", response_model=List[ConversacionResponse])
+def listar_conversaciones(
+    db: Session = Depends(get_db),
+    _admin: models.Usuario = Depends(solo_admin_mensajes),
+):
+    return _resumen_conversaciones(db, CANAL_DEFECTO)
 
 
 @router.get("/conversaciones/{clave}", response_model=List[MensajeResponse])
@@ -401,8 +592,7 @@ def ver_conversacion(
     _admin: models.Usuario = Depends(solo_admin_mensajes),
 ):
     filas = _conversacion(db, normalizar(clave), antes_de, limite, lee_admin=True)
-    autores = _autores(db, filas)
-    return [_serializar(m, autores, para_empleado=False) for m in filas]
+    return _serializar_lista(db, filas, para_empleado=False)
 
 
 @router.post("/conversaciones/{clave}", response_model=MensajeResponse, status_code=201)
@@ -416,7 +606,8 @@ def escribir_a_empleado(
     clave = normalizar(clave)
     if clave not in claves_con_mensajes(db):
         raise HTTPException(status_code=400, detail="Esta persona todavía no tiene MENSAJES")
-    m = models.Mensaje(clave=clave, de_admin=True, autor_id=admin.id, texto=texto, creado_at=_ahora())
+    m = models.Mensaje(clave=clave, de_admin=True, autor_id=admin.id, texto=texto, creado_at=_ahora(),
+                       canal=CANAL_DEFECTO)
     db.add(m)
     db.commit()
     db.refresh(m)
@@ -435,7 +626,8 @@ def escribir_a_todos(
         raise HTTPException(status_code=400, detail="No hay empleados con MENSAJES")
     lote, ahora = str(uuid.uuid4()), _ahora()
     db.add_all(
-        models.Mensaje(clave=c, de_admin=True, autor_id=admin.id, texto=texto, lote=lote, creado_at=ahora)
+        models.Mensaje(clave=c, de_admin=True, autor_id=admin.id, texto=texto, lote=lote, creado_at=ahora,
+                       canal=CANAL_DEFECTO)
         for c in claves
     )
     db.commit()
@@ -506,7 +698,8 @@ def escribir_a_grupo(
         raise HTTPException(status_code=400, detail=f"Nadie de {GRUPOS_MENSAJES[grupo]} tiene MENSAJES todavía")
     lote, ahora = str(uuid.uuid4()), _ahora()
     db.add_all(
-        models.Mensaje(clave=c, de_admin=True, autor_id=admin.id, texto=texto, lote=lote, creado_at=ahora)
+        models.Mensaje(clave=c, de_admin=True, autor_id=admin.id, texto=texto, lote=lote, creado_at=ahora,
+                       canal=CANAL_DEFECTO)
         for c in claves
     )
     db.commit()
@@ -521,8 +714,7 @@ def mi_conversacion(
     usuario: models.Usuario = Depends(solo_empleado_mensajes),
 ):
     filas = _conversacion(db, clave_de(usuario), antes_de, limite, lee_admin=False)
-    autores = _autores(db, filas)
-    return [_serializar(m, autores, para_empleado=True) for m in filas]
+    return _serializar_lista(db, filas, para_empleado=True)
 
 
 @router.post("/mi-conversacion", response_model=MensajeResponse, status_code=201)
@@ -532,11 +724,236 @@ def escribir_a_administracion(
     usuario: models.Usuario = Depends(solo_empleado_mensajes),
 ):
     texto = _texto_limpio(body)
-    m = models.Mensaje(clave=clave_de(usuario), de_admin=False, autor_id=usuario.id, texto=texto, creado_at=_ahora())
+    m = models.Mensaje(clave=clave_de(usuario), de_admin=False, autor_id=usuario.id, texto=texto, creado_at=_ahora(),
+                       canal=CANAL_DEFECTO)
     db.add(m)
     db.commit()
     db.refresh(m)
     return _serializar(m, _autores(db, [m]), para_empleado=True)
+
+
+# ------------------------------- canales (tipo WhatsApp) -------------------------------
+# Lado empleado: /canales, /mis-mensajes (mismo candado tiene_mensajes de siempre).
+# Lado atención: /atencion/... (admin: operaciones por defecto y cualquier canal con ?canal=;
+# quien tiene canal_chat: solo el suyo). Archivos: POST /archivo (los dos lados).
+
+class CanalResponse(BaseModel):
+    canal: str
+    etiqueta: str
+    ultimo_texto: Optional[str] = None
+    ultimo_at: Optional[datetime] = None
+    ultimo_de_admin: Optional[bool] = None
+    ultimo_archivo_tipo: Optional[str] = None
+    no_leidos: int
+
+
+class MensajeCanalCrear(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    texto: str = Field(..., max_length=TEXTO_MAXIMO)
+    canal: str = CANAL_DEFECTO
+
+
+@router.get("/canales", response_model=List[CanalResponse])
+def mis_canales(
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(solo_empleado_mensajes),
+):
+    M = models.Mensaje
+    clave = clave_de(usuario)
+    resumen = (
+        db.query(
+            M.canal,
+            func.max(M.id),
+            func.count(M.id).filter(M.de_admin == true(), M.leido_at.is_(None)),
+        )
+        .filter(M.clave == clave)
+        .group_by(M.canal)
+        .all()
+    )
+    ultimos_ids = [r[1] for r in resumen]
+    ultimos = {m.id: m for m in db.query(M).filter(M.id.in_(ultimos_ids)).all()} if ultimos_ids else {}
+    por_canal = {r[0]: (ultimos.get(r[1]), int(r[2] or 0)) for r in resumen}
+    propio = canal_que_atiende(usuario)
+    salida = []
+    # Siempre los 3 canales fijos, en el mismo orden (menos el que la persona atiende)
+    for canal, etiqueta in CANALES.items():
+        if canal == propio:
+            continue
+        ultimo, sin_leer = por_canal.get(canal, (None, 0))
+        salida.append({
+            "canal": canal,
+            "etiqueta": etiqueta,
+            "ultimo_texto": ultimo.texto if ultimo else None,
+            "ultimo_at": ultimo.creado_at if ultimo else None,
+            "ultimo_de_admin": ultimo.de_admin if ultimo else None,
+            "ultimo_archivo_tipo": ultimo.archivo_tipo if ultimo and ultimo.archivo_url else None,
+            "no_leidos": sin_leer,
+        })
+    return salida
+
+
+@router.get("/mis-mensajes", response_model=List[MensajeResponse])
+def mis_mensajes(
+    canal: Optional[str] = Query(None),
+    antes_de: Optional[int] = Query(None, ge=1),
+    limite: int = Query(LIMITE_DEFECTO, ge=1, le=LIMITE_MAXIMO),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(solo_empleado_mensajes),
+):
+    canal = canal_de_empleado(usuario, canal)
+    filas = _conversacion(db, clave_de(usuario), antes_de, limite, lee_admin=False, canal=canal)
+    return _serializar_lista(db, filas, para_empleado=True)
+
+
+@router.post("/mis-mensajes", response_model=MensajeResponse, status_code=201)
+def escribir_en_canal(
+    body: MensajeCanalCrear,
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(solo_empleado_mensajes),
+):
+    canal = canal_de_empleado(usuario, body.canal)
+    texto = _texto_limpio(MensajeCrear(texto=body.texto))
+    m = models.Mensaje(clave=clave_de(usuario), de_admin=False, autor_id=usuario.id, texto=texto,
+                       creado_at=_ahora(), canal=canal)
+    db.add(m)
+    db.commit()
+    db.refresh(m)
+    return _serializar(m, _autores(db, [m]), para_empleado=True)
+
+
+@router.get("/atencion/conversaciones", response_model=List[ConversacionResponse])
+def atencion_conversaciones(
+    canal: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(usuario_atiende),
+):
+    return _resumen_conversaciones(db, canal_de_atencion(usuario, canal))
+
+
+@router.get("/atencion/conversaciones/{clave}", response_model=List[MensajeResponse])
+def atencion_ver_conversacion(
+    clave: str,
+    canal: Optional[str] = Query(None),
+    antes_de: Optional[int] = Query(None, ge=1),
+    limite: int = Query(LIMITE_DEFECTO, ge=1, le=LIMITE_MAXIMO),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(usuario_atiende),
+):
+    canal = canal_de_atencion(usuario, canal)
+    filas = _conversacion(db, normalizar(clave), antes_de, limite, lee_admin=True, canal=canal)
+    return _serializar_lista(db, filas, para_empleado=False)
+
+
+def _clave_destino(db: Session, clave: str) -> str:
+    clave = normalizar(clave)
+    if not clave or clave not in claves_con_mensajes(db):
+        raise HTTPException(status_code=400, detail="Esta persona todavía no tiene MENSAJES")
+    return clave
+
+
+@router.post("/atencion/conversaciones/{clave}", response_model=MensajeResponse, status_code=201)
+def atencion_responder(
+    clave: str,
+    body: MensajeCrear,
+    canal: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(usuario_atiende),
+):
+    canal = canal_de_atencion(usuario, canal)
+    texto = _texto_limpio(body)
+    clave = _clave_destino(db, clave)
+    m = models.Mensaje(clave=clave, de_admin=True, autor_id=usuario.id, texto=texto,
+                       creado_at=_ahora(), canal=canal)
+    db.add(m)
+    db.commit()
+    db.refresh(m)
+    return _serializar(m, _autores(db, [m]), para_empleado=False)
+
+
+# ------------------------------- archivos -------------------------------
+
+def _tipo_real(contenido: bytes) -> Optional[str]:
+    # Firma de los primeros bytes: el content-type del navegador no basta
+    if contenido[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if contenido[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if contenido[:4] == b"RIFF" and contenido[8:12] == b"WEBP":
+        return "image/webp"
+    if contenido[:5] == b"%PDF-":
+        return "application/pdf"
+    return None
+
+
+async def _leer_archivo(archivo: UploadFile) -> tuple:
+    tipo = (archivo.content_type or "").split(";")[0].strip().lower()
+    if tipo not in TIPOS_ARCHIVO:
+        raise HTTPException(status_code=400, detail="Solo se pueden enviar fotos (JPG, PNG o WEBP) o archivos PDF")
+    contenido = await archivo.read(ARCHIVO_MAXIMO + 1)
+    if not contenido:
+        raise HTTPException(status_code=400, detail="El archivo está vacío")
+    if len(contenido) > ARCHIVO_MAXIMO:
+        raise HTTPException(status_code=400, detail="El archivo pesa más de 5 MB. Envía uno más ligero")
+    if _tipo_real(contenido) != tipo:
+        raise HTTPException(status_code=400, detail="El archivo no es una foto o PDF válido")
+    nombre = os.path.basename((archivo.filename or "").replace("\\", "/")).strip()[:255] or f"archivo.{TIPOS_ARCHIVO[tipo]}"
+    return contenido, tipo, nombre
+
+
+@router.post("/archivo", response_model=MensajeResponse, status_code=201)
+async def enviar_archivo(
+    archivo: UploadFile = File(...),
+    texto: Optional[str] = Form(None),
+    canal: Optional[str] = Form(None),
+    clave: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(get_current_user),
+):
+    """Sin clave: el empleado manda al canal (de_admin=false).
+    Con clave: quien atiende responde ese hilo (de_admin=true; admin o canal_chat del canal)."""
+    texto = (texto or "").strip()
+    if len(texto) > TEXTO_MAXIMO:
+        raise HTTPException(status_code=400, detail=f"El texto pasa de {TEXTO_MAXIMO} caracteres")
+    if (clave or "").strip():
+        canal = canal_de_atencion(usuario, canal)
+        clave_hilo = _clave_destino(db, clave)
+        de_admin = True
+    else:
+        if es_admin(usuario):
+            raise HTTPException(status_code=400, detail="Indica la clave de la persona a la que respondes")
+        if not tiene_mensajes(usuario, db):
+            raise HTTPException(status_code=403, detail="MENSAJES todavía no está disponible para tu usuario")
+        clave_hilo = clave_de(usuario)
+        if not clave_hilo:
+            raise HTTPException(status_code=400, detail="Tu usuario no tiene clave")
+        canal = canal_de_empleado(usuario, canal)
+        de_admin = False
+
+    contenido, tipo, nombre = await _leer_archivo(archivo)
+    ruta = f"{clave_hilo}/{uuid.uuid4().hex}.{TIPOS_ARCHIVO[tipo]}"
+    bucket = _supabase_admin().storage.from_(BUCKET_ARCHIVOS)
+    try:
+        bucket.upload(path=ruta, file=contenido, file_options={"content-type": tipo, "upsert": "false"})
+    except Exception:
+        log.exception("[mensajes] Falló la subida de %s", ruta)
+        raise HTTPException(status_code=502, detail="No se pudo subir el archivo, intenta de nuevo")
+
+    m = models.Mensaje(
+        clave=clave_hilo, de_admin=de_admin, autor_id=usuario.id, texto=texto, creado_at=_ahora(),
+        canal=canal, archivo_url=ruta, archivo_nombre=nombre, archivo_tipo=tipo,
+    )
+    try:
+        db.add(m)
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            bucket.remove([ruta])  # sin mensaje no debe quedar el archivo huérfano
+        except Exception:
+            log.exception("[mensajes] No se pudo borrar el archivo huérfano %s", ruta)
+        raise
+    db.refresh(m)
+    return _serializar(m, _autores(db, [m]), para_empleado=not de_admin, urls=_urls_firmadas([m]))
 
 
 # ------------------------------- cobertura -------------------------------
