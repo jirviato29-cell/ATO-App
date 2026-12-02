@@ -469,7 +469,7 @@ def alta_multiple(data: AltaMultipleRequest, db: Session = Depends(get_db), _adm
     return {"status": "success", "guardados": guardados, "errores": errores}
 
 
-ESTADOS_ACTIVACION = ("no_activado", "activado", "libre", "bloqueado")
+ESTADOS_ACTIVACION = ("no_activado", "activado", "libre", "bloqueado", "preactivado", "no_se_encuentra")
 
 @router.post("/activar/{equipo_id}")
 def cambiar_activacion(equipo_id: int, data: CambiarActivacionRequest, db: Session = Depends(get_db), _admin: models.Usuario = Depends(SOLO_ADMIN)):
