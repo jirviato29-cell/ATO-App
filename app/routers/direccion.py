@@ -5,7 +5,7 @@ from typing import List, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import extract, func, or_
+from sqlalchemy import case, extract, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app import models, schemas
@@ -605,12 +605,12 @@ def estadisticas_mes(
     tel_top_rows = (
         db.query(
             _modelo_expr.label("modelo"),
-            func.sum(models.Venta.cantidad).label("cnt"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("cnt"),
         )
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
         .filter(*f_ventas_tel)
         .group_by(_modelo_expr)
-        .order_by(func.sum(models.Venta.cantidad).desc())
+        .order_by(func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).desc())
         .limit(10)
         .all()
     )
@@ -622,7 +622,7 @@ def estadisticas_mes(
     # ── Accesorios ────────────────────────────────────────────────────────────
     acc_agg = (
         db.query(
-            func.sum(models.Venta.cantidad).label("total_unidades"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("total_unidades"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("monto_total"),
         )
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -659,13 +659,13 @@ def estadisticas_mes(
     top5 = (
         db.query(
             models.Venta.producto,
-            func.sum(models.Venta.cantidad).label("total_cantidad"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("total_cantidad"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("total_monto"),
         )
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
         .filter(*f_ventas_acc)
         .group_by(models.Venta.producto)
-        .order_by(func.sum(models.Venta.cantidad).desc())
+        .order_by(func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).desc())
         .limit(5)
         .all()
     )
@@ -673,13 +673,13 @@ def estadisticas_mes(
     top10 = (
         db.query(
             models.Venta.producto,
-            func.sum(models.Venta.cantidad).label("total_cantidad"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("total_cantidad"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("total_monto"),
         )
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
         .filter(*f_ventas_acc)
         .group_by(models.Venta.producto)
-        .order_by(func.sum(models.Venta.cantidad).desc())
+        .order_by(func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).desc())
         .limit(10)
         .all()
     )
@@ -831,7 +831,7 @@ def estadisticas_mes(
         db.query(
             models.Modulo.nombre.label("modulo"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("monto"),
-            func.sum(models.Venta.cantidad).label("unidades"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("unidades"),
         )
         .select_from(models.Venta)
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -939,7 +939,7 @@ def estadisticas_mes(
             extract("year", models.Venta.fecha).label("yr"),
             extract("month", models.Venta.fecha).label("mo"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("total"),
-            func.count(models.Venta.id).label("cnt"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=1)).label("cnt"),
         )
         .select_from(models.Venta)
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -1210,7 +1210,7 @@ def tiempo_real(
     # ── Accesorios hoy ────────────────────────────────────────────────────────
     acc_agg = (
         db.query(
-            func.sum(models.Venta.cantidad).label("total_unidades"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("total_unidades"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("monto_total"),
         )
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -1223,13 +1223,13 @@ def tiempo_real(
     top5 = (
         db.query(
             models.Venta.producto,
-            func.sum(models.Venta.cantidad).label("total_cantidad"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("total_cantidad"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("total_monto"),
         )
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
         .filter(*f_ventas_acc_hoy)
         .group_by(models.Venta.producto)
-        .order_by(func.sum(models.Venta.cantidad).desc())
+        .order_by(func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).desc())
         .limit(5)
         .all()
     )
@@ -1391,7 +1391,7 @@ def tiempo_real(
         db.query(
             models.Modulo.nombre.label("modulo"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("monto"),
-            func.sum(models.Venta.cantidad).label("unidades"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("unidades"),
         )
         .select_from(models.Venta)
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -1465,7 +1465,7 @@ def tiempo_real(
             extract("year", models.Venta.fecha).label("yr"),
             extract("month", models.Venta.fecha).label("mo"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("total"),
-            func.count(models.Venta.id).label("cnt"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=1)).label("cnt"),
         )
         .select_from(models.Venta)
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -1890,7 +1890,7 @@ def _generar_pdf_reporte(fecha: date, db: Session):
     tel_hoy_rows = (
         db.query(
             func.lower(models.Venta.tipo_venta),
-            func.coalesce(func.sum(models.Venta.cantidad), 0),
+            func.coalesce(func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)), 0),
         )
         .filter(
             models.Venta.fecha == fecha,
@@ -1911,7 +1911,7 @@ def _generar_pdf_reporte(fecha: date, db: Session):
 
     # Piezas de accesorios vendidas HOY (incluye las regaladas por promoción).
     dia_acc_piezas = int(
-        db.query(func.coalesce(func.sum(models.Venta.cantidad), 0))
+        db.query(func.coalesce(func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)), 0))
         .filter(
             models.Venta.fecha == fecha,
             func.lower(models.Venta.tipo_producto) == "accesorios",

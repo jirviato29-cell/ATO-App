@@ -378,7 +378,7 @@ def top_productos(
 ):
     query = db.query(
         models.Venta.producto,
-        func.sum(models.Venta.cantidad).label("total_vendidos"),
+        func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).label("total_vendidos"),
         func.sum(models.Venta.total).label("total_dinero")
     ).filter(
         models.Venta.cancelada == False
@@ -397,7 +397,7 @@ def top_productos(
     data = query.group_by(
         models.Venta.producto
     ).order_by(
-        func.sum(models.Venta.cantidad).desc()
+        func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=models.Venta.cantidad)).desc()
     ).limit(10).all()
 
     return [dict(row._mapping) for row in data]

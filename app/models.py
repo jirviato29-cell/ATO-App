@@ -222,6 +222,9 @@ class Venta(Base):
     devuelta_por = Column(Integer, nullable=True)
     promocion = Column(String(30), nullable=True)
     precio_original = Column(Float, nullable=True)
+    # Renglon en tarjeta de un pago dividido: lleva dinero, pero no es una pieza
+    # mas (la pieza la cuenta su renglon en efectivo). Columna creada a mano.
+    es_pago_dividido = Column(Boolean, nullable=False, default=False, server_default='false')
 
     empleado = relationship("Usuario", back_populates="ventas")
     comision_obj = relationship("Comision")

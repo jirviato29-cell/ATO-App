@@ -287,6 +287,7 @@ def _registrar_renglon_telefono(
         folio=folio,
         imei=imei,
         clasificacion=clasificacion,
+        es_pago_dividido=parte_tarjeta,
     )
     db.add(nueva)
     db.flush()
@@ -1522,6 +1523,7 @@ def crear_ventas_multiples(
                 clasificacion=item.clasificacion,
                 promocion=codigo_promo,
                 precio_original=precio_original,
+                es_pago_dividido=parte_tarjeta,
             )
 
             db.add(nueva)

@@ -5,7 +5,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import extract, func, text
+from sqlalchemy import case, extract, func, text
 from sqlalchemy.orm import Session
 
 from app import models
@@ -37,7 +37,7 @@ def ranking_modulos(
             models.Modulo.nombre.label("modulo"),
             models.Venta.tipo_producto,
             models.Venta.tipo_venta,
-            func.count(models.Venta.id).label("cnt"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=1)).label("cnt"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("monto"),
         )
         .select_from(models.Venta)
@@ -110,7 +110,7 @@ def ranking_modulos(
             extract("year", models.Venta.fecha).label("yr"),
             extract("month", models.Venta.fecha).label("mo"),
             func.sum(models.Venta.precio_unitario * models.Venta.cantidad).label("total"),
-            func.count(models.Venta.id).label("cnt"),
+            func.sum(case((models.Venta.es_pago_dividido == True, 0), else_=1)).label("cnt"),
         )
         .select_from(models.Venta)
         .join(models.Modulo, models.Venta.modulo_id == models.Modulo.id)
@@ -239,7 +239,7 @@ def ranking_modulos_hoy(
             GROUP BY modulo_id
         ) acc ON acc.modulo_id = m.id
         LEFT JOIN (
-            SELECT modulo_id, SUM(cantidad) AS cant
+            SELECT modulo_id, SUM(CASE WHEN es_pago_dividido THEN 0 ELSE cantidad END) AS cant
             FROM ventas
             WHERE fecha = :dia AND tipo_producto = 'telefono'
               AND (cancelada IS NULL OR cancelada = false) AND (devuelta IS NULL OR devuelta = false)
@@ -262,7 +262,7 @@ def ranking_modulos_hoy(
             GROUP BY modulo_id
         ) accm ON accm.modulo_id = m.id
         LEFT JOIN (
-            SELECT modulo_id, SUM(cantidad) AS cant
+            SELECT modulo_id, SUM(CASE WHEN es_pago_dividido THEN 0 ELSE cantidad END) AS cant
             FROM ventas
             WHERE date_trunc('month', fecha) = date_trunc('month', CAST(:dia AS date))
               AND tipo_producto = 'telefono'

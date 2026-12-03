@@ -259,6 +259,7 @@ def sueldos_encargados(
         equipos = sum(
             v.cantidad for v in ventas_dia
             if _es_telefono(_normalizar(v.producto))
+            and not v.es_pago_dividido  # la parte en tarjeta no es otro equipo
         )
         accesorios = sum(
             round(v.precio_unitario * v.cantidad, 2)
