@@ -134,6 +134,8 @@ def obtener_corte_direccion(
             metodo_pago=v.metodo_pago,
             empleado_username=v.empleado.username if v.empleado else None,
             cancelada=v.cancelada or False,
+            folio=v.folio,
+            es_pago_dividido=bool(v.es_pago_dividido),
         )
         for v in ventas_db
     ]

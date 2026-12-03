@@ -288,6 +288,7 @@ class VentaResponse(VentaCreate):
     devuelta: Optional[bool] = False
     fecha_devolucion: Optional[date] = None
     monto_devuelto: Optional[float] = None
+    es_pago_dividido: Optional[bool] = False
 
     class Config:
 
@@ -1043,6 +1044,8 @@ class VentaResumenItem(BaseModel):
     metodo_pago: Optional[str] = None
     empleado_username: Optional[str] = None
     cancelada: bool = False
+    folio: Optional[str] = None
+    es_pago_dividido: bool = False
 
 
 class DireccionCorteResponse(CorteDiaResponse):
