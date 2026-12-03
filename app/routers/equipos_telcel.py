@@ -371,6 +371,7 @@ def faltantes_imei(modulo_id: int, db: Session = Depends(get_db)):
                     "equipo_id": eq.id,
                     "tiene_imei": True,
                     "activado": eq.activado,
+                    "estado_activacion": eq.estado_activacion,
                 })
             else:
                 filas.append({
@@ -381,6 +382,7 @@ def faltantes_imei(modulo_id: int, db: Session = Depends(get_db)):
                     "equipo_id": None,
                     "tiene_imei": False,
                     "activado": False,
+                    "estado_activacion": None,
                 })
     return filas
 
