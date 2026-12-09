@@ -90,7 +90,7 @@ def revertir_plan(
         )
 
     # ── c) Liberar el IMEI en equipos_telcel (PASO NUEVO) ─────────────────────
-    # El flujo de planes NUNCA marca un equipo como vendido. Si el IMEI de este
+    # Desde dic 2026 crear_plan_tarifario SI marca el IMEI como vendido. Si el IMEI de este
     # plan aparece en 'vendido', es porque una venta normal distinta lo vendio y
     # puede seguir viva: liberarlo a ciegas le quitaria el equipo a esa venta.
     # Por eso solo se libera cuando el equipo no tiene folio_venta, o cuando ese
@@ -358,6 +358,37 @@ def crear_plan_tarifario(
         db.add(venta_pi)
         db.flush()
         nuevo.venta_pi_id = venta_pi.id
+
+    # --- Marcar el IMEI como vendido en equipos_telcel ---
+    # Antes el plan descontaba inventario_modulo y kardex pero NUNCA tocaba
+    # equipos_telcel: el IMEI se quedaba en 'surtido' y luego el conteo fisico
+    # lo sacaba como 'ajuste'. Aqui se marca igual que en ventas.py.
+    # No se lanza error si el IMEI no cuadra, para no bloquear la venta del plan:
+    # solo se avisa en el log.
+    if hay_equipo and plan.imei and str(plan.imei).strip():
+        imei_norm = str(plan.imei).strip().upper()
+        equipo_tel = (
+            db.query(models.EquiposTelcel)
+            .filter(func.upper(func.trim(models.EquiposTelcel.imei)) == imei_norm)
+            .first()
+        )
+        if equipo_tel is None:
+            print(f"[ALERTA plan IMEI] Plan {nuevo.id} imei '{plan.imei}': no existe en equipos_telcel.")
+        elif equipo_tel.estatus != "surtido" or equipo_tel.modulo_id != modulo_id:
+            print(
+                f"[ALERTA plan IMEI] Plan {nuevo.id} imei '{plan.imei}': estatus "
+                f"'{equipo_tel.estatus}' modulo {equipo_tel.modulo_id} (plan en modulo {modulo_id}). No se marca."
+            )
+        else:
+            venta_espejo = (
+                db.query(models.Venta).filter(models.Venta.id == nuevo.venta_pi_id).first()
+                if nuevo.venta_pi_id else None
+            )
+            equipo_tel.estatus = "vendido"
+            equipo_tel.fecha_venta = datetime.now(ZoneInfo("America/Mexico_City")).replace(tzinfo=None)
+            # Mismo folio que la venta espejo (puede ser None); asi revertir_plan
+            # lo puede liberar si el plan se cancela o se borra.
+            equipo_tel.folio_venta = venta_espejo.folio if venta_espejo else None
 
     db.commit()
     db.refresh(nuevo)
