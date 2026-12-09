@@ -339,35 +339,51 @@ def _historial_para_claude(db, conv_id: int) -> list:
     return mensajes
 
 
-def _equipos_en_existencia(db) -> str:
-    """Telefonos TELCEL disponibles hoy (por IMEI), con su precio de contado del sistema."""
+PAYJOY_MINIMO = 1500   # equipos de menos de $1,500 no entran en PayJoy
+
+
+def _formas_de_pago(tipo: str, precio) -> str:
+    """Telcel: plan, Paguitos, PayJoy (desde $1,500) y contado. Libre: solo contado y PayJoy (desde $1,500)."""
+    payjoy = bool(precio) and float(precio) >= PAYJOY_MINIMO
+    if tipo == "libre":
+        return "contado o PayJoy" if payjoy else "solo contado"
+    return "plan, Paguitos, PayJoy o contado" if payjoy else "plan, Paguitos o contado"
+
+
+def _equipos_en_existencia(db) -> dict:
+    """Telefonos disponibles hoy (por IMEI) con precio de contado del sistema, separados en Telcel y libres."""
     try:
         filas = db.execute(text("""
             SELECT e.producto, COUNT(*) AS piezas, MAX(g.precio) AS precio
             FROM equipos_telcel e
             LEFT JOIN inventario_general g ON UPPER(TRIM(g.clave)) = UPPER(TRIM(e.clave))
             WHERE e.estatus IN ('surtido', 'en_bodega')
-              AND UPPER(e.producto) LIKE 'TELEFONO TELCEL%'
+              AND (UPPER(e.producto) LIKE 'TELEFONO TELCEL%' OR UPPER(e.producto) LIKE 'TELEFONO LIBRE%')
             GROUP BY e.producto
-            ORDER BY e.producto
+            ORDER BY MAX(g.precio) NULLS LAST, e.producto
         """)).fetchall()
     except Exception:
         db.rollback()
         log.exception("[bot-whatsapp] No se pudo leer el inventario de equipos")
-        return ""
-    lineas = []
+        return {"telcel": "", "libre": ""}
+    listas = {"telcel": [], "libre": []}
     for producto, piezas, precio in filas:
-        nombre = producto.upper().replace("TELEFONO TELCEL", "").strip()
+        p = producto.upper()
+        tipo = "libre" if p.startswith("TELEFONO LIBRE") else "telcel"
+        nombre = p.replace("TELEFONO TELCEL", "").replace("TELEFONO LIBRE", "").strip()
         precio_txt = f"${float(precio):,.0f}" if precio else "precio por confirmar"
-        lineas.append(f"- {nombre}: contado {precio_txt}")
-    return "\n".join(lineas)
+        listas[tipo].append(f"- {nombre}: contado {precio_txt} ({_formas_de_pago(tipo, precio)})")
+    return {k: "\n".join(v) for k, v in listas.items()}
 
 
-def _prompt_sistema(cfg: dict, paso: int, datos: dict, equipos: str = "") -> str:
+def _prompt_sistema(cfg: dict, paso: int, datos: dict, equipos=None) -> str:
+    if isinstance(equipos, str):
+        equipos = {"telcel": equipos, "libre": ""}
+    equipos = equipos or {"telcel": "", "libre": ""}
     partes = [PROMPT_BASE]
     if cfg.get("ofertas"):
         partes.append("## Ofertas vigentes / promoción (es lo PRIMERO que ofreces; úsalas tal cual, no inventes otras)\n" + cfg["ofertas"])
-    if equipos:
+    if equipos.get("telcel"):
         partes.append(
             "## Otros equipos Telcel en existencia hoy (inventario real de ATO)\n"
             "PRIORIDAD: siempre ofrece primero el equipo de la promoción vigente (sección \"Ofertas vigentes\"). "
@@ -377,8 +393,18 @@ def _prompt_sistema(cfg: dict, paso: int, datos: dict, equipos: str = "") -> str
             "- Precio de contado: dalo SOLO si el cliente pregunta por contado o por cuánto cuesta el equipo de contado.\n"
             "- En plan: el pago inicial y la mensualidad dependen de la evaluación de Telcel; no des cifras, se las manda el asesor en su cotización.\n"
             "- Colores: no los tenemos en sistema; dile que el asesor le confirma colores disponibles.\n"
-            "- También se pueden llevar en abonos con Paguitos o PayJoy en nuestros módulos.\n"
-            + equipos
+            "- Formas de pago: van entre paréntesis en cada equipo. PayJoy solo en equipos desde $1,500.\n"
+            "- Si pide equipos por precio (ej. \"menores de 2 mil\"), da solo los que entran, con su precio de contado.\n"
+            + equipos["telcel"]
+        )
+    if equipos.get("libre"):
+        partes.append(
+            "## Equipos LIBRES en existencia hoy (inventario real de ATO)\n"
+            "Úsala SOLO si el cliente pide ver modelos, pregunta por un modelo en específico o por precios. Nunca los ofrezcas por tu cuenta.\n"
+            "- Los libres NO entran en plan Telcel ni en Paguitos. Solo de contado, o PayJoy si el equipo cuesta $1,500 o más.\n"
+            "- Si el cliente quiere plan, ofrécele un equipo Telcel o la promoción.\n"
+            "- PayJoy y contado se hacen en nuestros módulos.\n"
+            + equipos["libre"]
         )
     if cfg.get("preguntas_frecuentes"):
         partes.append("## Preguntas frecuentes (responde así)\n" + cfg["preguntas_frecuentes"])
@@ -437,7 +463,7 @@ def _llamar_claude(cliente, cfg, system, historial):
 
 
 def pedir_respuesta_a_claude(cfg: dict, historial: list, paso: int, datos: dict,
-                             equipos: str = "") -> Optional[dict]:
+                             equipos=None) -> Optional[dict]:
     api_key = _env("BOT_ANTHROPIC_API_KEY") or _env("ANTHROPIC_API_KEY")
     if not api_key:
         log.error("Falta BOT_ANTHROPIC_API_KEY")
