@@ -20,8 +20,13 @@ LIMITE_PIEZA_CARA = 1000  # piezas de mas de $1,000 tienen tope y nunca llevan d
 # (clave en promociones.claves) vendido de Contado, con pago en efectivo.
 MICA_GRATIS = "MICA_GRATIS"
 CLAVE_MICA_GRATIS = "MICHIDRO199"
+# REGALO_PAYJOY: 1 regalo en $0 por cada telefono vendido con PayJoy y pago en
+# efectivo. El cliente elige uno de los accesorios de promociones.claves
+# (hoy MIC149 mica de $149 y MUL99 multicargador de $99).
+REGALO_PAYJOY = "REGALO_PAYJOY"
+TIPOS_VENTA_PAYJOY = {"pajoy", "payjoy"}
 # Promos que se calculan aparte y conviven con 3X2/2DA30 en el mismo ticket.
-PROMOS_APARTE = {"FUNDAS30", MICA_GRATIS}
+PROMOS_APARTE = {"FUNDAS30", MICA_GRATIS, REGALO_PAYJOY}
 
 
 def hoy_mx() -> date:
@@ -97,6 +102,14 @@ def calcular_precios_promo(codigo: str, renglones: List[dict], claves_promo: Opt
         for r in renglones:
             if r["clave"] != CLAVE_MICA_GRATIS:
                 raise ValueError(f"La clave {r['clave']} no participa en la promoción MICA_GRATIS.")
+        return [(r["idx"], r["cantidad"], 0.0) for r in renglones]
+
+    if codigo == REGALO_PAYJOY:
+        # Reglas (telefono PayJoy, efectivo, tope) en preparar_renglones_promocion.
+        permitidas = {c.strip().upper() for c in (claves_promo or []) if c}
+        for r in renglones:
+            if r["clave"] not in permitidas:
+                raise ValueError(f"La clave {r['clave']} no es un regalo de la promoción PayJoy.")
         return [(r["idx"], r["cantidad"], 0.0) for r in renglones]
 
     if codigo == "3X2":
@@ -191,6 +204,25 @@ def preparar_renglones_promocion(
             rechazar("La mica de hidrogel gratis requiere un teléfono participante vendido de Contado en la misma venta.")
         if micas > participantes:
             rechazar(f"Solo se permite 1 mica de hidrogel gratis por teléfono participante (llevas {micas} para {participantes}).")
+
+    if REGALO_PAYJOY in codigos:
+        if (venta.metodo_pago or "").strip().lower() != "efectivo":
+            rechazar("El regalo PayJoy solo aplica con pago en efectivo.")
+        telefonos_payjoy = sum(
+            p.cantidad or 0
+            for p in venta.productos
+            if (p.tipo_producto or "").strip().lower() == "telefono"
+            and (p.tipo_venta or "").strip().lower() in TIPOS_VENTA_PAYJOY
+        )
+        regalos = sum(
+            p.cantidad or 0
+            for p in venta.productos
+            if (p.promocion or "").strip().upper() == REGALO_PAYJOY
+        )
+        if telefonos_payjoy == 0:
+            rechazar("El regalo PayJoy requiere un teléfono vendido con PayJoy en la misma venta.")
+        if regalos > telefonos_payjoy:
+            rechazar(f"Solo se permite 1 regalo por teléfono PayJoy (llevas {regalos} para {telefonos_payjoy}).")
 
     renglones_por_codigo: dict = {}
     originales: dict = {}
