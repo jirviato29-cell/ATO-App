@@ -20,8 +20,8 @@ LIMITE_PIEZA_CARA = 1000  # piezas de mas de $1,000 tienen tope y nunca llevan d
 # (clave en promociones.claves) vendido de Contado, con pago en efectivo.
 MICA_GRATIS = "MICA_GRATIS"
 CLAVE_MICA_GRATIS = "MICHIDRO199"
-# REGALO_PAYJOY: 1 regalo en $0 por cada telefono vendido con PayJoy y pago en
-# efectivo. El cliente elige uno de los accesorios de promociones.claves
+# REGALO_PAYJOY: 1 regalo en $0 por cada telefono vendido con PayJoy, con pago en
+# efectivo o tarjeta (el enganche puede ser $0). El cliente elige uno de promociones.claves
 # (hoy MIC149 mica de $149 y MUL99 multicargador de $99).
 REGALO_PAYJOY = "REGALO_PAYJOY"
 TIPOS_VENTA_PAYJOY = {"pajoy", "payjoy"}
@@ -150,6 +150,11 @@ def calcular_precios_promo(codigo: str, renglones: List[dict], claves_promo: Opt
 
     bloques = n // grupo
     caras = sum(1 for p, _ in piezas if p > LIMITE_PIEZA_CARA)
+    # 3X2: 1 sola pieza de mas de $1,000 en toda la venta. 2DA30: 1 por cada par.
+    if codigo == "3X2" and caras > 1:
+        raise ValueError(
+            f"En {codigo} solo se permite 1 pieza de más de $1,000 por venta (llevas {caras})."
+        )
     if caras > bloques:
         raise ValueError(
             f"En {codigo} solo se permite 1 pieza de más de $1,000 por cada {grupo} piezas "
@@ -229,9 +234,9 @@ def preparar_renglones_promocion(
         if micas > participantes:
             rechazar(f"Solo se permite 1 mica de hidrogel gratis por teléfono participante (llevas {micas} para {participantes}).")
 
+    # PayJoy: el cliente solo paga el enganche (a veces $0), asi que aplica en
+    # efectivo o tarjeta (dividido ya se rechazo arriba).
     if REGALO_PAYJOY in codigos:
-        if (venta.metodo_pago or "").strip().lower() != "efectivo":
-            rechazar("El regalo PayJoy solo aplica con pago en efectivo.")
         telefonos_payjoy = sum(
             p.cantidad or 0
             for p in venta.productos
