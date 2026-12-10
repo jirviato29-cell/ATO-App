@@ -150,6 +150,11 @@ def calcular_precios_promo(codigo: str, renglones: List[dict], claves_promo: Opt
 
     bloques = n // grupo
     caras = sum(1 for p, _ in piezas if p > LIMITE_PIEZA_CARA)
+    # 3X2: 1 sola pieza de mas de $1,000 en toda la venta. 2DA30: 1 por cada par.
+    if codigo == "3X2" and caras > 1:
+        raise ValueError(
+            f"En {codigo} solo se permite 1 pieza de más de $1,000 por venta (llevas {caras})."
+        )
     if caras > bloques:
         raise ValueError(
             f"En {codigo} solo se permite 1 pieza de más de $1,000 por cada {grupo} piezas "
