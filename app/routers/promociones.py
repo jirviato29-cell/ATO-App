@@ -31,9 +31,13 @@ TIPOS_VENTA_PAYJOY = {"pajoy", "payjoy"}
 REGALO_CONTADO = "REGALO_CONTADO"
 PRECIO_MIN_REGALO_CONTADO = 1899
 # Promos de regalo elegido: el precio va en $0 y la clave debe estar en promociones.claves.
-REGALOS_ELEGIDOS = {REGALO_PAYJOY: "PayJoy", REGALO_CONTADO: "de Contado"}
+# REGALO_HIDROGEL: 1 regalo en $0 (claves en promociones.claves, p. ej. MIC149) por
+# cada mica de hidrogel (clave MICHIDRO...) comprada sin otra promocion, en efectivo.
+REGALO_HIDROGEL = "REGALO_HIDROGEL"
+PREFIJO_CLAVE_HIDROGEL = "MICHIDRO"
+REGALOS_ELEGIDOS = {REGALO_PAYJOY: "PayJoy", REGALO_CONTADO: "de Contado", REGALO_HIDROGEL: "por mica de hidrogel"}
 # Promos que se calculan aparte y conviven con 3X2/2DA30 en el mismo ticket.
-PROMOS_APARTE = {"FUNDAS30", MICA_GRATIS, REGALO_PAYJOY, REGALO_CONTADO}
+PROMOS_APARTE = {"FUNDAS30", MICA_GRATIS, REGALO_PAYJOY, REGALO_CONTADO, REGALO_HIDROGEL}
 
 
 def hoy_mx() -> date:
@@ -263,6 +267,26 @@ def preparar_renglones_promocion(
             )
             if micas + regalos > con_alguna:
                 rechazar("Cada teléfono lleva un solo regalo: la mica gratis y el regalo de Contado no se juntan en el mismo teléfono.")
+
+    if REGALO_HIDROGEL in codigos:
+        if (venta.metodo_pago or "").strip().lower() != "efectivo":
+            rechazar("El regalo por mica de hidrogel solo aplica con pago en efectivo.")
+        compradas = sum(
+            p.cantidad or 0
+            for p in venta.productos
+            if (p.tipo_producto or "").strip().lower() != "telefono"
+            and (p.clave or "").strip().upper().startswith(PREFIJO_CLAVE_HIDROGEL)
+            and not (p.promocion or "").strip()
+        )
+        regalos = sum(
+            p.cantidad or 0
+            for p in venta.productos
+            if (p.promocion or "").strip().upper() == REGALO_HIDROGEL
+        )
+        if compradas == 0:
+            rechazar("El regalo por mica de hidrogel requiere comprar una mica de hidrogel (sin otra promoción) en la misma venta.")
+        if regalos > compradas:
+            rechazar(f"Solo se permite 1 regalo por mica de hidrogel comprada (llevas {regalos} para {compradas}).")
 
     renglones_por_codigo: dict = {}
     originales: dict = {}
