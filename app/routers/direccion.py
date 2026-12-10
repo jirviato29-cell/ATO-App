@@ -21,6 +21,15 @@ FACTOR_CRECIMIENTO = 1.03
 router = APIRouter()
 
 
+def _solo_telefonos_quien_tiene(user: models.Usuario) -> bool:
+    """¿Quién tiene?: admin y dirección ven todo; encargado solo teléfonos."""
+    if user.is_admin or user.rol in (models.RolEnum.direccion, models.RolEnum.admin):
+        return False
+    if user.rol == models.RolEnum.encargado:
+        return True
+    raise HTTPException(status_code=403, detail="Sin permiso para este recurso")
+
+
 def _verificar_rol(user: models.Usuario):
     if user.is_admin:
         return
@@ -367,7 +376,7 @@ def buscar_producto(
     user: models.Usuario = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _verificar_rol(user)
+    solo_telefonos = _solo_telefonos_quien_tiene(user)
 
     if len(q.strip()) < 2:
         return []
@@ -406,7 +415,7 @@ def buscar_producto(
 
     # 2) Resto (accesorios, o telefonos en M2/RO/MF): mismo patron de hoy sobre
     #    inventario_modulo, evitando duplicar los telefonos ya contados por IMEI.
-    resto_rows = (
+    resto_query = (
         db.query(
             models.InventarioModulo.producto,
             models.Modulo.nombre.label("modulo_nombre"),
@@ -422,9 +431,11 @@ def buscar_producto(
                 models.Modulo.nombre.in_(MODULOS_PENDIENTES),
             ),
         )
-        .group_by(models.InventarioModulo.producto, models.Modulo.nombre)
-        .all()
     )
+    # Encargado: sin accesorios (solo teléfonos de M2/RO/MF que siguen aquí)
+    if solo_telefonos:
+        resto_query = resto_query.filter(models.InventarioModulo.tipo_producto == "telefono")
+    resto_rows = resto_query.group_by(models.InventarioModulo.producto, models.Modulo.nombre).all()
 
     # 3) Combinar: sumar cantidades por producto + modulo. Un mismo producto
     #    puede tener varias claves; debe salir una sola fila por modulo (sumada).
@@ -454,9 +465,9 @@ def stock_por_modulo(
     user: models.Usuario = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _verificar_rol(user)
+    solo_telefonos = _solo_telefonos_quien_tiene(user)
 
-    rows = (
+    query = (
         db.query(
             models.Modulo.nombre.label("modulo"),
             func.sum(models.InventarioModulo.cantidad).label("total_productos"),
@@ -464,7 +475,11 @@ def stock_por_modulo(
         )
         .join(models.InventarioModulo, models.Modulo.id == models.InventarioModulo.modulo_id)
         .filter(~models.Modulo.nombre.in_(MODULOS_EXCLUIR_SQL))
-        .group_by(models.Modulo.nombre)
+    )
+    if solo_telefonos:
+        query = query.filter(models.InventarioModulo.tipo_producto == "telefono")
+    rows = (
+        query.group_by(models.Modulo.nombre)
         .order_by(func.sum(models.InventarioModulo.cantidad).desc())
         .all()
     )
