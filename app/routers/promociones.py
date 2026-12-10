@@ -32,7 +32,7 @@ REGALO_CONTADO = "REGALO_CONTADO"
 PRECIO_MIN_REGALO_CONTADO = 1899
 # Promos de regalo elegido: el precio va en $0 y la clave debe estar en promociones.claves.
 # REGALO_HIDROGEL: 1 regalo en $0 (claves en promociones.claves, p. ej. MIC149) por
-# cada mica de hidrogel (clave MICHIDRO...) comprada sin otra promocion, en efectivo.
+# cada mica de hidrogel (clave MICHIDRO...) comprada sin otra promocion, efectivo o tarjeta.
 REGALO_HIDROGEL = "REGALO_HIDROGEL"
 PREFIJO_CLAVE_HIDROGEL = "MICHIDRO"
 REGALOS_ELEGIDOS = {REGALO_PAYJOY: "PayJoy", REGALO_CONTADO: "de Contado", REGALO_HIDROGEL: "por mica de hidrogel"}
@@ -268,9 +268,8 @@ def preparar_renglones_promocion(
             if micas + regalos > con_alguna:
                 rechazar("Cada teléfono lleva un solo regalo: la mica gratis y el regalo de Contado no se juntan en el mismo teléfono.")
 
+    # Es de accesorios: aplica en efectivo o tarjeta (dividido ya se rechazo arriba).
     if REGALO_HIDROGEL in codigos:
-        if (venta.metodo_pago or "").strip().lower() != "efectivo":
-            rechazar("El regalo por mica de hidrogel solo aplica con pago en efectivo.")
         compradas = sum(
             p.cantidad or 0
             for p in venta.productos
