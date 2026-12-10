@@ -12,7 +12,11 @@ from app.utilidades import calcular_comision_telefono, enviar_ticket, mismo_foli
 from datetime import date
 from app.routers.kardex import registrar_kardex
 from app.routers.planes_tarifarios import revertir_plan
-from app.routers.promociones import preparar_renglones_promocion
+from app.routers.promociones import (
+    preparar_renglones_promocion,
+    MICA_GRATIS, REGALO_PAYJOY, REGALO_CONTADO, REGALO_HIDROGEL,
+    TIPOS_VENTA_PAYJOY, PREFIJO_CLAVE_HIDROGEL,
+)
 import os
 import re
 from supabase import create_client
@@ -939,6 +943,125 @@ def _venta_desconto_inventario(db: Session, venta: models.Venta) -> bool:
     return False
 
 
+# ── Regalos que se quedan sin su teléfono (o su mica de hidrogel) ──────────
+# Al cancelar o devolver el renglon que gano un regalo, el regalo del mismo
+# ticket se cancela tambien y regresa al inventario del modulo. Se cuentan los
+# renglones que siguen vigentes en el folio y se cancelan solo los regalos que
+# sobran (con 2 telefonos PayJoy y 2 regalos, cancelar 1 telefono quita 1 regalo).
+def _regresar_accesorio_cancelado(db: Session, venta: models.Venta, current_user: models.Usuario) -> None:
+    """Marca cancelado un renglon de accesorio y, si desconto inventario, lo
+    regresa al modulo con su kardex CANCELACION_VENTA. Sin commit."""
+    if _venta_desconto_inventario(db, venta):
+        prod_general = (
+            db.query(models.InventarioGeneral)
+            .filter(models.InventarioGeneral.producto == venta.producto)
+            .first()
+        )
+        inventario = None
+        if prod_general:
+            inventario = (
+                db.query(models.InventarioModulo)
+                .filter(
+                    models.InventarioModulo.clave == prod_general.clave,
+                    models.InventarioModulo.modulo_id == venta.modulo_id,
+                )
+                .first()
+            )
+        if not inventario:
+            inventario = (
+                db.query(models.InventarioModulo)
+                .filter(
+                    models.InventarioModulo.producto == venta.producto,
+                    models.InventarioModulo.modulo_id == venta.modulo_id,
+                )
+                .first()
+            )
+        if inventario:
+            inventario.cantidad += venta.cantidad
+        else:
+            print(
+                f"[ALERTA regalo] Venta {venta.id} (producto '{venta.producto}', "
+                f"modulo {venta.modulo_id}) sin fila en inventario_modulo. Stock NO devuelto."
+            )
+        registrar_kardex(
+            db=db,
+            producto=venta.producto,
+            tipo_producto=venta.tipo_producto,
+            cantidad=venta.cantidad,
+            tipo_movimiento="CANCELACION_VENTA",
+            usuario_id=current_user.id,
+            modulo_origen_id=None,
+            modulo_destino_id=venta.modulo_id,
+            referencia_id=venta.id,
+        )
+    venta.cancelada = True
+
+
+def _cancelar_regalos_sin_base(db: Session, venta: models.Venta, current_user: models.Usuario) -> int:
+    """Despues de cancelar o devolver `venta`, cancela los regalos de su folio
+    que ya no tienen telefono (o mica de hidrogel) que los respalde. Regresa
+    cuantos renglones de regalo cancelo. Sin commit."""
+    if not venta.folio:
+        return 0
+    db.flush()
+    vigentes = (
+        db.query(models.Venta)
+        .filter(
+            models.Venta.folio == venta.folio,
+            models.Venta.modulo_id == venta.modulo_id,
+            models.Venta.cancelada.isnot(True),
+            models.Venta.devuelta.isnot(True),
+        )
+        .order_by(models.Venta.id.desc())
+        .all()
+    )
+
+    def es_regalo(v, codigos) -> bool:
+        return (v.promocion or "").strip().upper() in codigos
+
+    def cant(rows) -> int:
+        return sum(int(v.cantidad or 0) for v in rows)
+
+    telefonos = [v for v in vigentes if (v.tipo_producto or "").strip().lower() == "telefono" and not v.es_pago_dividido]
+    payjoy = cant(t for t in telefonos if (t.tipo_venta or "").strip().lower() in TIPOS_VENTA_PAYJOY)
+
+    # El tope de $1,899 ya se reviso al vender; aqui basta contar los de Contado.
+    contado = cant(t for t in telefonos if (t.tipo_venta or "").strip().lower() == "contado")
+
+    def es_hidrogel_comprada(v) -> bool:
+        if (v.tipo_producto or "").strip().lower() == "telefono" or (v.promocion or "").strip():
+            return False
+        gen = (
+            db.query(models.InventarioGeneral.clave, models.InventarioGeneral.precio)
+            .filter(func.upper(func.trim(models.InventarioGeneral.producto)) == (v.producto or "").strip().upper())
+            .first()
+        )
+        if gen is None or not (gen.clave or "").strip().upper().startswith(PREFIJO_CLAVE_HIDROGEL):
+            return False
+        return gen.precio is None or float(v.precio_unitario or 0) + 0.01 >= float(gen.precio)
+
+    hidrogel = cant(v for v in vigentes if es_hidrogel_comprada(v))
+
+    canceladas = 0
+
+    def quitar_sobrantes(codigos, permitidos: int):
+        nonlocal canceladas
+        regalos = [v for v in vigentes if not v.cancelada and es_regalo(v, codigos)]
+        sobran = cant(regalos) - permitidos
+        for r in regalos:  # del mas nuevo al mas viejo
+            if sobran <= 0:
+                break
+            _regresar_accesorio_cancelado(db, r, current_user)
+            sobran -= int(r.cantidad or 0)
+            canceladas += 1
+
+    quitar_sobrantes({REGALO_PAYJOY}, payjoy)
+    # Mica gratis y regalo de Contado comparten el telefono de Contado: 1 por telefono.
+    quitar_sobrantes({MICA_GRATIS, REGALO_CONTADO}, contado)
+    quitar_sobrantes({REGALO_HIDROGEL}, hidrogel)
+    return canceladas
+
+
 @router.put("/ventas/{venta_id}/cancelar", response_model=schemas.VentaResponse)
 def cancelar_venta(
     venta_id: int,
@@ -1082,6 +1205,11 @@ def cancelar_venta(
             referencia_id=venta.id
         )
 
+    # Si este renglon ganaba un regalo en el mismo ticket, el regalo se cancela
+    # tambien y regresa al inventario del modulo.
+    if not (venta.promocion or "").strip():
+        _cancelar_regalos_sin_base(db, venta, current_user)
+
     db.commit()
     db.refresh(venta)
 
@@ -1217,6 +1345,11 @@ def devolver_venta(
             modulo_destino_id=venta.modulo_id,
             referencia_id=venta.id
         )
+
+    # Igual que al cancelar: el regalo que ganaba este renglon se cancela y
+    # regresa al inventario del modulo.
+    if not (venta.promocion or "").strip():
+        _cancelar_regalos_sin_base(db, venta, current_user)
 
     db.commit()
     db.refresh(venta)

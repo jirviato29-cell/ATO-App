@@ -62,6 +62,19 @@ def promo_vigente(db: Session, codigo: str, hoy: Optional[date] = None) -> Optio
     )
 
 
+def precio_lista(db: Session, clave: Optional[str], producto: Optional[str] = None) -> Optional[float]:
+    """Precio de inventario_general por clave; sin clave, por nombre exacto."""
+    q = db.query(models.InventarioGeneral.precio)
+    clave = (clave or "").strip().upper()
+    if clave:
+        fila = q.filter(func.upper(func.trim(models.InventarioGeneral.clave)) == clave).first()
+    elif (producto or "").strip():
+        fila = q.filter(func.upper(func.trim(models.InventarioGeneral.producto)) == producto.strip().upper()).first()
+    else:
+        fila = None
+    return float(fila.precio) if fila is not None and fila.precio is not None else None
+
+
 def _modulo_id(usuario: models.Usuario) -> Optional[int]:
     return usuario.modulo.id if usuario.modulo else usuario.modulo_id
 
@@ -243,14 +256,23 @@ def preparar_renglones_promocion(
             if (p.tipo_producto or "").strip().lower() == "telefono"
             and (p.tipo_venta or "").strip().lower() == "contado"
         ]
-        elegibles = sum(p.cantidad or 0 for p in contado if (p.precio_unitario or 0) >= PRECIO_MIN_REGALO_CONTADO)
+        # Califica el telefono cuyo precio de lista (inventario_general) es de $1,899
+        # o mas y que se cobra a ese precio o mas: con descuento no entra ninguna
+        # promocion. Si el telefono no esta en el catalogo, se usa el precio cobrado.
+        def califica_regalo_contado(p) -> bool:
+            cobrado = float(p.precio_unitario or 0)
+            lista = precio_lista(db, p.clave, p.producto)
+            if lista is None:
+                return cobrado >= PRECIO_MIN_REGALO_CONTADO
+            return lista >= PRECIO_MIN_REGALO_CONTADO and cobrado + 0.01 >= lista
+        elegibles = sum(p.cantidad or 0 for p in contado if califica_regalo_contado(p))
         regalos = sum(
             p.cantidad or 0
             for p in venta.productos
             if (p.promocion or "").strip().upper() == REGALO_CONTADO
         )
         if elegibles == 0:
-            rechazar(f"El regalo de Contado requiere un teléfono de Contado de ${PRECIO_MIN_REGALO_CONTADO:,} o más en la misma venta.")
+            rechazar(f"El regalo de Contado requiere un teléfono de Contado de ${PRECIO_MIN_REGALO_CONTADO:,} o más, cobrado a su precio de lista (sin descuento), en la misma venta.")
         if regalos > elegibles:
             rechazar(f"Solo se permite 1 regalo por teléfono de Contado de ${PRECIO_MIN_REGALO_CONTADO:,} o más (llevas {regalos} para {elegibles}).")
         # Un solo regalo por teléfono: no se junta con la mica de hidrogel gratis.
@@ -258,7 +280,7 @@ def preparar_renglones_promocion(
             claves_mica = {(c or "").strip().upper() for c in (promos_por_codigo[MICA_GRATIS].claves or [])}
             con_alguna = sum(
                 p.cantidad or 0 for p in contado
-                if (p.precio_unitario or 0) >= PRECIO_MIN_REGALO_CONTADO
+                if califica_regalo_contado(p)
                 or (p.clave or "").strip().upper() in claves_mica
             )
             micas = sum(
@@ -269,13 +291,19 @@ def preparar_renglones_promocion(
                 rechazar("Cada teléfono lleva un solo regalo: la mica gratis y el regalo de Contado no se juntan en el mismo teléfono.")
 
     # Es de accesorios: aplica en efectivo o tarjeta (dividido ya se rechazo arriba).
+    # La mica de hidrogel comprada cuenta solo si se cobra a su precio de lista:
+    # rebajada o en $0 no gana el regalo.
     if REGALO_HIDROGEL in codigos:
+        def hidrogel_a_precio(p) -> bool:
+            lista = precio_lista(db, p.clave)
+            return lista is not None and float(p.precio_unitario or 0) + 0.01 >= lista
         compradas = sum(
             p.cantidad or 0
             for p in venta.productos
             if (p.tipo_producto or "").strip().lower() != "telefono"
             and (p.clave or "").strip().upper().startswith(PREFIJO_CLAVE_HIDROGEL)
             and not (p.promocion or "").strip()
+            and hidrogel_a_precio(p)
         )
         regalos = sum(
             p.cantidad or 0
@@ -283,7 +311,7 @@ def preparar_renglones_promocion(
             if (p.promocion or "").strip().upper() == REGALO_HIDROGEL
         )
         if compradas == 0:
-            rechazar("El regalo por mica de hidrogel requiere comprar una mica de hidrogel (sin otra promoción) en la misma venta.")
+            rechazar("El regalo por mica de hidrogel requiere comprar una mica de hidrogel a su precio de lista (sin descuento ni otra promoción) en la misma venta.")
         if regalos > compradas:
             rechazar(f"Solo se permite 1 regalo por mica de hidrogel comprada (llevas {regalos} para {compradas}).")
 
