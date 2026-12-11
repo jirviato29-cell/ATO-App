@@ -1,7 +1,7 @@
 -- ============================================================
 -- MIGRACIÓN 004 — Seguimiento de cada chat de WhatsApp
--- PENDIENTE: se ejecuta a mano en Supabase → SQL Editor ANTES de
--- publicar el servidor con la pantalla nueva. No la ejecuta la app.
+-- YA EJECUTADA en Supabase (2026-12-11), antes de publicar el
+-- servidor con la pantalla nueva. Se guarda solo como registro.
 -- ============================================================
 
 -- Cada chat del bot lleva:
