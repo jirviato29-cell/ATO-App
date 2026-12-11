@@ -5,18 +5,21 @@ Prefijo: /bot-whatsapp/admin
 Tablas: bot_conversaciones, bot_mensajes, bot_config (creadas a mano en Supabase).
 """
 
+import io
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import models
 from app.database import get_db
-from app.routers.bot_whatsapp import GRAPH_URL, _env, enviar_texto, guardar_saliente
+from app.routers.bot_whatsapp import (
+    GRAPH_URL, ULTIMO_ERROR_ENVIO, _env, enviar_imagen_media, enviar_texto, guardar_saliente, subir_media,
+)
 from app.utilidades import verificar_rol_requerido
 
 router = APIRouter()
@@ -24,6 +27,11 @@ solo_admin = verificar_rol_requerido(models.RolEnum.admin)
 
 VENTANA_HORAS = 24          # Meta solo deja escribir libre dentro de 24 h del ultimo mensaje del cliente
 TEXTO_MAXIMO = 4000
+PIE_MAXIMO = 1024           # WhatsApp corta el texto de una foto en 1024 letras
+FOTO_ENTRADA_MAX = 20 * 1024 * 1024   # lo que aceptamos de la pantalla
+FOTO_WA_MAX = 5 * 1024 * 1024         # lo maximo que WhatsApp acepta por foto
+FOTO_LADO_MAX = 2560
+TEXTO_SOLO_FOTO = "📷 Foto"
 ESTADOS = ("bot", "asesor", "cerrado")
 # Seguimiento del tramite (lo pone el equipo a mano). Clave -> texto en pantalla.
 SEGUIMIENTOS = {
@@ -236,6 +244,92 @@ def responder(
     if not wid:
         raise HTTPException(status_code=502, detail="WhatsApp no aceptó el mensaje. Revisa el detalle en el chat.")
     return {"ok": True, "wa_message_id": wid}
+
+
+def _preparar_foto(contenido: bytes) -> tuple:
+    """Deja la foto lista para WhatsApp: JPG o PNG de 5 MB o menos, girada bien y sin
+    datos ocultos (ubicacion, modelo del celular). Regresa (bytes, tipo, extension)."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    try:
+        img = Image.open(io.BytesIO(contenido))
+        img.load()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        raise HTTPException(status_code=400, detail="El archivo no es una foto válida (usa JPG, PNG o WEBP)")
+    formato = (img.format or "").upper()
+    if formato not in ("JPEG", "PNG", "WEBP"):
+        raise HTTPException(status_code=400, detail="Solo se pueden mandar fotos JPG, PNG o WEBP")
+    img = ImageOps.exif_transpose(img)
+    if max(img.size) > FOTO_LADO_MAX:
+        img.thumbnail((FOTO_LADO_MAX, FOTO_LADO_MAX))
+
+    # Las capturas de pantalla (PNG) se quedan en PNG para que el texto se lea nitido
+    if formato == "PNG":
+        salida = io.BytesIO()
+        img.save(salida, format="PNG", optimize=True)
+        if salida.tell() <= FOTO_WA_MAX:
+            return salida.getvalue(), "image/png", "png"
+
+    # Todo lo demas (o un PNG muy pesado) se manda como JPG
+    if img.mode in ("RGBA", "LA", "P"):
+        fondo = Image.new("RGB", img.size, (255, 255, 255))
+        rgba = img.convert("RGBA")
+        fondo.paste(rgba, mask=rgba.split()[-1])
+        img = fondo
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+    calidad = 88
+    while True:
+        salida = io.BytesIO()
+        img.save(salida, format="JPEG", quality=calidad, optimize=True)
+        if salida.tell() <= FOTO_WA_MAX:
+            return salida.getvalue(), "image/jpeg", "jpg"
+        if calidad > 60:
+            calidad -= 10
+        else:
+            img.thumbnail((int(max(img.size) * 0.75),) * 2)
+
+
+@router.post("/conversaciones/{conv_id}/imagen")
+async def responder_imagen(
+    conv_id: int,
+    foto: UploadFile = File(...),
+    texto: str = Form(""),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(solo_admin),
+):
+    """Manda una foto al cliente, con un texto opcional abajo."""
+    pie = (texto or "").strip()
+    if len(pie) > PIE_MAXIMO:
+        raise HTTPException(status_code=400, detail=f"El texto de la foto es muy largo (máximo {PIE_MAXIMO} caracteres)")
+    contenido = await foto.read(FOTO_ENTRADA_MAX + 1)
+    if not contenido:
+        raise HTTPException(status_code=400, detail="La foto está vacía")
+    if len(contenido) > FOTO_ENTRADA_MAX:
+        raise HTTPException(status_code=400, detail="La foto pesa más de 20 MB")
+    c = _conversacion(db, conv_id)
+    if not _ventana_abierta(c["ultimo_entrante"]):
+        raise HTTPException(
+            status_code=409,
+            detail="Ya pasaron más de 24 horas desde el último mensaje del cliente. "
+                   "WhatsApp no deja escribirle hasta que él vuelva a escribir.",
+        )
+    datos, tipo, ext = _preparar_foto(contenido)
+    media_id = subir_media(datos, tipo, f"foto.{ext}")
+    wid = enviar_imagen_media(c["wa_id"], media_id, pie) if media_id else None
+    if not media_id and not ULTIMO_ERROR_ENVIO["texto"]:
+        ULTIMO_ERROR_ENVIO["texto"] = "error: no se pudo subir la foto"
+    guardar_saliente(db, conv_id, wid, "asesor", "image", pie or TEXTO_SOLO_FOTO, media_id=media_id)
+    db.execute(text("""
+        UPDATE bot_conversaciones SET
+            estado = CASE WHEN estado = 'bot' THEN 'asesor' ELSE estado END,
+            atendido_por = :u, no_leidos = 0,
+            ultimo_mensaje_at = NOW(), updated_at = NOW()
+        WHERE id = :id
+    """), {"u": usuario.username, "id": conv_id})
+    db.commit()
+    if not wid:
+        raise HTTPException(status_code=502, detail="WhatsApp no aceptó la foto. Revisa el detalle en el chat.")
+    return {"ok": True, "wa_message_id": wid, "media_id": media_id}
 
 
 class CambioEstado(BaseModel):

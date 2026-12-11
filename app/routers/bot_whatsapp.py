@@ -166,6 +166,41 @@ def enviar_imagen(wa_id: str, url: str) -> Optional[str]:
     return _enviar({"to": wa_id, "type": "image", "image": {"link": url}})
 
 
+def subir_media(contenido: bytes, tipo: str, nombre: str) -> Optional[str]:
+    """Sube un archivo a WhatsApp (se guarda alla 30 dias). Regresa su media_id o None."""
+    token = _env("BOT_WA_TOKEN")
+    phone_id = _env("BOT_WA_PHONE_NUMBER_ID")
+    ULTIMO_ERROR_ENVIO["texto"] = None
+    if not token or not phone_id:
+        ULTIMO_ERROR_ENVIO["texto"] = "error: faltan BOT_WA_TOKEN o BOT_WA_PHONE_NUMBER_ID"
+        log.error("[bot-whatsapp] Faltan BOT_WA_TOKEN o BOT_WA_PHONE_NUMBER_ID")
+        return None
+    try:
+        r = requests.post(
+            f"{GRAPH_URL}/{phone_id}/media",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"messaging_product": "whatsapp", "type": tipo},
+            files={"file": (nombre, contenido, tipo)},
+            timeout=60,
+        )
+        if r.status_code >= 300:
+            ULTIMO_ERROR_ENVIO["texto"] = f"error {r.status_code} al subir la foto: {r.text[:300]}"
+            log.error("[bot-whatsapp] Error al subir media %s: %s", r.status_code, r.text[:500])
+            return None
+        return r.json().get("id")
+    except Exception as e:
+        ULTIMO_ERROR_ENVIO["texto"] = f"error al subir la foto: {e}"[:300]
+        log.exception("[bot-whatsapp] Excepcion al subir media")
+        return None
+
+
+def enviar_imagen_media(wa_id: str, media_id: str, pie: str = "") -> Optional[str]:
+    imagen = {"id": media_id}
+    if pie:
+        imagen["caption"] = pie
+    return _enviar({"to": wa_id, "type": "image", "image": imagen})
+
+
 def marcar_leido(wa_message_id: str) -> None:
     _enviar({"status": "read", "message_id": wa_message_id})
 
@@ -297,14 +332,14 @@ def _avisar_asesor(conv_id: int, motivo: str) -> None:
 
 
 def guardar_saliente(db, conv_id: int, wa_message_id: Optional[str], autor: str,
-                     tipo: str, texto: str) -> None:
+                     tipo: str, texto: str, media_id: Optional[str] = None) -> None:
     db.execute(
         text("""
-            INSERT INTO bot_mensajes (conversacion_id, wa_message_id, direccion, autor, tipo, texto, estado_envio)
-            VALUES (:c, :w, 'saliente', :a, :t, :x, :e)
+            INSERT INTO bot_mensajes (conversacion_id, wa_message_id, direccion, autor, tipo, texto, media_id, estado_envio)
+            VALUES (:c, :w, 'saliente', :a, :t, :x, :m, :e)
             ON CONFLICT (wa_message_id) DO NOTHING
         """),
-        {"c": conv_id, "w": wa_message_id, "a": autor, "t": tipo, "x": texto,
+        {"c": conv_id, "w": wa_message_id, "a": autor, "t": tipo, "x": texto, "m": media_id,
          "e": "enviado" if wa_message_id else (ULTIMO_ERROR_ENVIO["texto"] or "error")},
     )
 
