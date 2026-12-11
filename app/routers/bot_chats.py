@@ -25,6 +25,16 @@ solo_admin = verificar_rol_requerido(models.RolEnum.admin)
 VENTANA_HORAS = 24          # Meta solo deja escribir libre dentro de 24 h del ultimo mensaje del cliente
 TEXTO_MAXIMO = 4000
 ESTADOS = ("bot", "asesor", "cerrado")
+# Seguimiento del tramite (lo pone el equipo a mano). Clave -> texto en pantalla.
+SEGUIMIENTOS = {
+    "revisando": "Revisando",
+    "pendiente": "Pendiente",
+    "cotizando": "Haciendo cotización",
+    "rechazado_buro": "Rechazado por buró",
+    "cancelado": "Cancelado",
+}
+NOMBRE_MAXIMO = 40
+NOTA_MAXIMA = 500
 CLAVES_EDITABLES = (
     "bot_activo", "ofertas", "preguntas_frecuentes", "reglas_extra",
     "img_libre_400", "img_libre_lineanueva", "img_libre_portabilidad",
@@ -73,6 +83,7 @@ def resumen(db: Session = Depends(get_db), _u=Depends(solo_admin)):
 def listar_conversaciones(
     filtro: str = Query("todos"),
     q: Optional[str] = Query(None),
+    seguimiento: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     _u=Depends(solo_admin),
 ):
@@ -83,13 +94,19 @@ def listar_conversaciones(
         params["estado"] = filtro
     elif filtro == "completos":
         condiciones.append("c.datos_completos")
+    if seguimiento == "sin":
+        condiciones.append("c.seguimiento IS NULL")
+    elif seguimiento in SEGUIMIENTOS:
+        condiciones.append("c.seguimiento = :seg")
+        params["seg"] = seguimiento
     if q and q.strip():
-        condiciones.append("(c.wa_id LIKE :q OR c.nombre_perfil ILIKE :q)")
+        condiciones.append("(c.wa_id LIKE :q OR c.nombre_perfil ILIKE :q OR c.asignado_a ILIKE :q)")
         params["q"] = f"%{q.strip()}%"
     where = ("WHERE " + " AND ".join(condiciones)) if condiciones else ""
     filas = db.execute(text(f"""
         SELECT c.id, c.wa_id, c.nombre_perfil, c.estado, c.paso, c.datos_completos,
                c.no_leidos, c.datos->>'motivo_asesor' AS motivo, c.atendido_por,
+               c.asignado_a, c.seguimiento, c.seguimiento_nota,
                c.ultimo_mensaje_at,
                u.texto AS ultimo_texto, u.autor AS ultimo_autor,
                (SELECT MAX(created_at) FROM bot_mensajes e
@@ -114,6 +131,9 @@ def listar_conversaciones(
             "no_leidos": f["no_leidos"],
             "motivo": f["motivo"],
             "atendido_por": f["atendido_por"],
+            "asignado_a": f["asignado_a"],
+            "seguimiento": f["seguimiento"],
+            "seguimiento_nota": f["seguimiento_nota"],
             "ultimo_at": _iso(f["ultimo_mensaje_at"]),
             "ultimo_texto": (f["ultimo_texto"] or "")[:160],
             "ultimo_autor": f["ultimo_autor"],
@@ -157,6 +177,11 @@ def ver_conversacion(conv_id: int, db: Session = Depends(get_db), _u=Depends(sol
         "datos": c["datos"] or {},
         "datos_completos": c["datos_completos"],
         "atendido_por": c["atendido_por"],
+        "asignado_a": c["asignado_a"],
+        "seguimiento": c["seguimiento"],
+        "seguimiento_nota": c["seguimiento_nota"],
+        "seguimiento_por": c["seguimiento_por"],
+        "seguimiento_at": _iso(c["seguimiento_at"]),
         "ventana_abierta": _ventana_abierta(c["ultimo_entrante"]),
         "mensajes": [
             {
@@ -235,6 +260,60 @@ def cambiar_estado(
     """), {"e": body.estado, "u": usuario.username, "id": conv_id})
     db.commit()
     return {"ok": True, "estado": body.estado}
+
+
+# --------------------------------------------------------------------------
+# Seguimiento: quien lo atiende, en que va y por que
+# --------------------------------------------------------------------------
+
+@router.get("/seguimientos")
+def opciones_seguimiento(db: Session = Depends(get_db), _u=Depends(solo_admin)):
+    """Lista fija de estados y los nombres que ya se han usado (para sugerirlos)."""
+    nombres = db.execute(text("""
+        SELECT asignado_a FROM bot_conversaciones
+        WHERE asignado_a IS NOT NULL AND asignado_a <> ''
+        GROUP BY asignado_a ORDER BY MAX(seguimiento_at) DESC NULLS LAST LIMIT 30
+    """)).scalars().all()
+    return {
+        "estados": [{"valor": k, "etiqueta": v} for k, v in SEGUIMIENTOS.items()],
+        "nombres": list(nombres),
+    }
+
+
+class CambioSeguimiento(BaseModel):
+    asignado_a: Optional[str] = None
+    seguimiento: Optional[str] = None
+    nota: Optional[str] = None
+
+
+def _limpio(valor: Optional[str], maximo: int, campo: str) -> Optional[str]:
+    v = (valor or "").strip()
+    if len(v) > maximo:
+        raise HTTPException(status_code=400, detail=f"{campo}: máximo {maximo} caracteres")
+    return v or None
+
+
+@router.put("/conversaciones/{conv_id}/seguimiento")
+def guardar_seguimiento(
+    conv_id: int,
+    body: CambioSeguimiento,
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(solo_admin),
+):
+    seg = (body.seguimiento or "").strip() or None
+    if seg is not None and seg not in SEGUIMIENTOS:
+        raise HTTPException(status_code=400, detail="Estado de seguimiento no válido")
+    asignado = _limpio(body.asignado_a, NOMBRE_MAXIMO, "Quién atiende")
+    nota = _limpio(body.nota, NOTA_MAXIMA, "Nota")
+    _conversacion(db, conv_id)
+    db.execute(text("""
+        UPDATE bot_conversaciones SET
+            asignado_a = :a, seguimiento = :s, seguimiento_nota = :n,
+            seguimiento_por = :u, seguimiento_at = NOW(), updated_at = NOW()
+        WHERE id = :id
+    """), {"a": asignado, "s": seg, "n": nota, "u": usuario.username, "id": conv_id})
+    db.commit()
+    return {"ok": True, "asignado_a": asignado, "seguimiento": seg, "seguimiento_nota": nota}
 
 
 # --------------------------------------------------------------------------
