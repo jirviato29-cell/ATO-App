@@ -635,6 +635,9 @@ def registrar_entrante(wa_id: str, nombre: Optional[str], msg: dict) -> Optional
                     no_leidos = bot_conversaciones.no_leidos + 1,
                     estado = CASE WHEN bot_conversaciones.estado = 'cerrado' THEN 'bot'
                                   ELSE bot_conversaciones.estado END,
+                    -- Si el cliente vuelve a escribir, el chat sale del archivo
+                    archivado = FALSE,
+                    archivado_at = NULL,
                     ultimo_mensaje_at = NOW(),
                     updated_at = NOW()
                 RETURNING id

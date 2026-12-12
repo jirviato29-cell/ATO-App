@@ -115,7 +115,7 @@ def listar_conversaciones(
         SELECT c.id, c.wa_id, c.nombre_perfil, c.estado, c.paso, c.datos_completos,
                c.no_leidos, c.datos->>'motivo_asesor' AS motivo, c.atendido_por,
                c.asignado_a, c.seguimiento, c.seguimiento_nota,
-               c.ultimo_mensaje_at,
+               c.ultimo_mensaje_at, c.archivado, c.archivado_at,
                u.texto AS ultimo_texto, u.autor AS ultimo_autor,
                (SELECT MAX(created_at) FROM bot_mensajes e
                  WHERE e.conversacion_id = c.id AND e.direccion = 'entrante') AS ultimo_entrante
@@ -146,6 +146,8 @@ def listar_conversaciones(
             "ultimo_texto": (f["ultimo_texto"] or "")[:160],
             "ultimo_autor": f["ultimo_autor"],
             "ventana_abierta": _ventana_abierta(f["ultimo_entrante"]),
+            "archivado": f["archivado"],
+            "archivado_at": _iso(f["archivado_at"]),
         }
         for f in filas
     ]
@@ -354,6 +356,28 @@ def cambiar_estado(
     """), {"e": body.estado, "u": usuario.username, "id": conv_id})
     db.commit()
     return {"ok": True, "estado": body.estado}
+
+
+@router.post("/conversaciones/{conv_id}/archivar")
+def archivar(conv_id: int, db: Session = Depends(get_db), _u=Depends(solo_admin)):
+    _conversacion(db, conv_id)
+    db.execute(text("""
+        UPDATE bot_conversaciones SET archivado = TRUE, archivado_at = NOW(), updated_at = NOW()
+        WHERE id = :id
+    """), {"id": conv_id})
+    db.commit()
+    return {"ok": True, "archivado": True}
+
+
+@router.post("/conversaciones/{conv_id}/desarchivar")
+def desarchivar(conv_id: int, db: Session = Depends(get_db), _u=Depends(solo_admin)):
+    _conversacion(db, conv_id)
+    db.execute(text("""
+        UPDATE bot_conversaciones SET archivado = FALSE, archivado_at = NULL, updated_at = NOW()
+        WHERE id = :id
+    """), {"id": conv_id})
+    db.commit()
+    return {"ok": True, "archivado": False}
 
 
 # --------------------------------------------------------------------------
