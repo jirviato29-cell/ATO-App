@@ -22,6 +22,7 @@ from app.routers import bot_chats
 from app.routers import bot_catalogo
 from app.routers import mensajes
 from app.routers import aprobaciones
+from app.routers import buzon_planes
 from fastapi.middleware.cors import CORSMiddleware
 Base.metadata.create_all(bind=engine)
 app = FastAPI()
@@ -88,3 +89,4 @@ app.include_router(bot_chats.router, prefix="/bot-whatsapp/admin", tags=["Bot Wh
 app.include_router(bot_catalogo.router, prefix="/bot-whatsapp/catalogo", tags=["Catálogo WhatsApp"])
 app.include_router(mensajes.router, prefix="/mensajes", tags=["Mensajes"])
 app.include_router(aprobaciones.router, prefix="/aprobaciones", tags=["Aprobaciones"])
+app.include_router(buzon_planes.router, prefix="/buzon-planes", tags=["Buzón de planes"])
