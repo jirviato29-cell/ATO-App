@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from typing import Optional
 
 from app import models
+from app.config import get_current_user
 from app.database import get_db
 from app.utilidades import verificar_rol_requerido
 
@@ -160,7 +161,8 @@ def listar_equipos(
     producto: str | None = None,
     fecha_inicio: str | None = None,
     fecha_fin: str | None = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _user: models.Usuario = Depends(get_current_user)
 ):
     query = db.query(models.EquiposTelcel)
 
@@ -293,7 +295,7 @@ def listar_equipos(
 
 
 @router.get("/buscar-imei/{imei}")
-def buscar_por_imei(imei: str, db: Session = Depends(get_db)):
+def buscar_por_imei(imei: str, db: Session = Depends(get_db), _user: models.Usuario = Depends(get_current_user)):
     imei = imei.strip()
 
     equipo = (
@@ -374,7 +376,7 @@ def marcar_surtidos(data: MarcarSurtidosRequest, db: Session = Depends(get_db), 
 
 
 @router.get("/faltantes-imei/{modulo_id}")
-def faltantes_imei(modulo_id: int, db: Session = Depends(get_db)):
+def faltantes_imei(modulo_id: int, db: Session = Depends(get_db), _user: models.Usuario = Depends(get_current_user)):
     # 1. Teléfonos en existencia del módulo (por cantidad)
     telefonos = (
         db.query(models.InventarioModulo)
