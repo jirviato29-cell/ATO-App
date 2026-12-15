@@ -230,6 +230,18 @@ class Venta(Base):
     comision_obj = relationship("Comision")
     modulo = relationship("Modulo", back_populates="ventas")
 
+    @property
+    def comision_telefono(self):
+        """Comision de esta venta de telefono con la misma regla que la nomina
+        (una sola comision: PayJoy 100, Paguitos 110, la lista o los $10 de
+        Contado). None si no es telefono. La pagina de ventas la muestra tal cual."""
+        if self.tipo_producto != "telefono":
+            return None
+        from app.services import comision_unitaria_telefono, _abajo_del_precio
+        base = self.comision_obj.cantidad if self.comision_obj is not None else 0
+        unitaria = comision_unitaria_telefono(base, self.tipo_venta, _abajo_del_precio(self))
+        return unitaria * (self.cantidad or 0)
+
 class VentaChip(Base):
     __tablename__ = "venta_chips"
 
