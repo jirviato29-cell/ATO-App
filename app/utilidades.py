@@ -66,17 +66,11 @@ def enviar_ticket(destinatario: str, venta_data: dict):
 
 
 def calcular_comision_telefono(v):
+    # Una sola comision por telefono: PayJoy, Paguitos, la lista o los $10.
+    from app.services import comision_unitaria_telefono
     comision_base = v.comision_obj.cantidad if v.comision_obj else 0
-    tipo = v.tipo_venta or ""
-    # Contado con comisión especial: los $10 NO se suman
-    if tipo == "Contado" and comision_base > 0:
-        return comision_base * v.cantidad
-    # Vendido abajo del precio (comision_id=None y comision_monto=0): sin los
-    # $10 de Contado. Con comision_monto NULL se suman como siempre.
-    if v.comision_monto is not None and v.comision_monto == 0 and v.comision_id is None:
-        return 0
-    extra = {"Contado": 10, "Paguitos": 110, "Pajoy": 100}.get(tipo, 0)
-    return (comision_base + extra) * v.cantidad
+    abajo = v.comision_monto is not None and v.comision_monto == 0 and v.comision_id is None
+    return comision_unitaria_telefono(comision_base, v.tipo_venta, abajo) * v.cantidad
 
 
 

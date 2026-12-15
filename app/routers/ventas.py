@@ -2719,9 +2719,13 @@ def agregar_comision_por_tipo_venta(
     # Comisión extra según el tipo de venta
     comision_extra = comisiones_por_tipo.get(venta.tipo_venta, 0)
 
-    # Cálculo total
+    # Cálculo total: una sola comision por telefono (PayJoy, Paguitos, lista o $10)
     if venta.tipo_producto and venta.tipo_producto.lower() == "telefono":
-        comision_total = (comision_base * venta.cantidad) + comision_extra
+        from app.services import comision_unitaria_telefono, _abajo_del_precio
+        comision_total = comision_unitaria_telefono(
+            comision_base, venta.tipo_venta, _abajo_del_precio(venta)
+        ) * venta.cantidad
+        comision_extra = comision_total - comision_base * venta.cantidad
     else:
         comision_total = comision_base * venta.cantidad
 

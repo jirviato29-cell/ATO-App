@@ -17,6 +17,45 @@ def _abajo_del_precio(v) -> bool:
     return v.comision_monto is not None and v.comision_monto == 0 and v.comision_id is None
 
 
+# Comision de un telefono: se paga UNA sola, nunca dos (regla de Josue, 15-dic-2026).
+#   PayJoy   -> $100 (aunque el telefono tenga comision en la lista)
+#   Paguitos -> $110 (aunque el telefono tenga comision en la lista)
+#   Con comision en la lista (Contado, plan...) -> lo de la lista, sin los $10
+#   Contado sin lista -> $10
+#   Vendido abajo del precio (comision_id None y comision_monto 0) -> $0
+# Antes PayJoy y Paguitos sumaban la lista: lista + 100 / lista + 110.
+COMISION_TELEFONO_POR_TIPO = {"Pajoy": 100, "Paguitos": 110}
+COMISION_TELEFONO_CONTADO_SIN_LISTA = 10
+
+
+def comision_unitaria_telefono(base, tipo_venta, abajo_del_precio: bool) -> float:
+    """Comision de UNA pieza de telefono. Misma regla que _unitaria_tel_sql."""
+    if abajo_del_precio:
+        return 0.0
+    tipo = (tipo_venta or "").strip()
+    fija = {k.lower(): v for k, v in COMISION_TELEFONO_POR_TIPO.items()}.get(tipo.lower())
+    if fija is not None:
+        return float(fija)
+    base = float(base or 0)
+    if base > 0:
+        return base
+    if tipo.lower() == "contado":
+        return float(COMISION_TELEFONO_CONTADO_SIN_LISTA)
+    return 0.0
+
+
+def _unitaria_tel_sql(base):
+    """Version SQL de comision_unitaria_telefono (base = Comision.cantidad)."""
+    return case(
+        (_ABAJO_DEL_PRECIO, 0),
+        (models.Venta.tipo_venta == "Pajoy", COMISION_TELEFONO_POR_TIPO["Pajoy"]),
+        (models.Venta.tipo_venta == "Paguitos", COMISION_TELEFONO_POR_TIPO["Paguitos"]),
+        (base > 0, base),
+        (models.Venta.tipo_venta == "Contado", COMISION_TELEFONO_CONTADO_SIN_LISTA),
+        else_=0,
+    )
+
+
 
 from sqlalchemy import func, case
 
@@ -41,21 +80,8 @@ def _comisiones_detalle(db: Session, inicio: date, fin: date) -> dict:
     tocar el calculo. dias_congelados_batch se llama UNA vez por request.
     """
     _base = func.coalesce(models.Comision.cantidad, 0)
-    _extra = case(
-        (_ABAJO_DEL_PRECIO, 0),
-        (models.Venta.tipo_venta == "Contado",  10),
-        (models.Venta.tipo_venta == "Pajoy",   100),
-        (models.Venta.tipo_venta == "Paguitos",110),
-        else_=0
-    )
-    # Contado con comision especial: solo base (sin sumar $10)
-    _unitaria_tel = case(
-        (
-            (models.Venta.tipo_venta == "Contado") & (_base > 0),
-            _base
-        ),
-        else_=_base + _extra
-    )
+    # Una sola comision por telefono (ver comision_unitaria_telefono).
+    _unitaria_tel = _unitaria_tel_sql(_base)
     ventas_rows = (
         db.query(
             models.Venta.empleado_id,
@@ -162,23 +188,8 @@ def obtener_desglose_comisiones_por_empleado(db: Session, inicio: date, fin: dat
             func.sum(
                 case(
                     (models.Venta.tipo_producto == "telefono",
-                     case(
-                         (
-                             (models.Venta.tipo_venta == "Contado") &
-                             (func.coalesce(models.Comision.cantidad, 0) > 0),
-                             func.coalesce(models.Comision.cantidad, 0) * models.Venta.cantidad
-                         ),
-                         else_=(
-                             func.coalesce(models.Comision.cantidad, 0) +
-                             case(
-                                 (_ABAJO_DEL_PRECIO, 0),
-                                 (models.Venta.tipo_venta == "Contado",  10),
-                                 (models.Venta.tipo_venta == "Pajoy",   100),
-                                 (models.Venta.tipo_venta == "Paguitos",110),
-                                 else_=0
-                             )
-                         ) * models.Venta.cantidad
-                     )),
+                     _unitaria_tel_sql(func.coalesce(models.Comision.cantidad, 0))
+                     * models.Venta.cantidad),
                     else_=0
                 )
             ).label("total_telefonos"),
@@ -285,20 +296,14 @@ def calcular_totales_comisiones(
     total_telefonos = 0.0
     total_chips = 0.0
 
-    _extra_por_tipo = {"Contado": 10, "Paguitos": 110, "Pajoy": 100}
-
     for v in ventas:
         comision_base = getattr(getattr(v, "comision_obj", None), "cantidad", 0) or 0
         cantidad = getattr(v, "cantidad", 0) or 0
 
         if v.tipo_producto == "telefono":
-            tipo = v.tipo_venta or ""
-            if tipo == "Contado" and comision_base > 0:
-                comision_total = comision_base * cantidad
-            elif _abajo_del_precio(v):
-                comision_total = 0.0
-            else:
-                comision_total = (comision_base + _extra_por_tipo.get(tipo, 0)) * cantidad
+            comision_total = comision_unitaria_telefono(
+                comision_base, v.tipo_venta, _abajo_del_precio(v)
+            ) * cantidad
             comision_total, marcado = aplicar_congelamiento(
                 comision_total, v.fecha in congelados
             )
