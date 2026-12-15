@@ -229,6 +229,44 @@ def listar_equipos(
                 nombre = (v.nombre_englobado or "").strip() or v.nombre_completo or v.username or ""
                 vendedor_por_folio[v.folio] = nombre.strip().upper()
 
+    # Equipos vendidos en plan tarifario: la venta espejo no lleva IMEI ni
+    # chip_casado, asi que el numero y el vendedor salen de planes_tarifarios.
+    # Solo se consulta para vendidos que no tienen venta normal con numero.
+    plan_por_imei = {}
+    imeis_sin_venta = {
+        e.imei.strip().upper()
+        for e in equipos
+        if e.estatus == "vendido" and e.imei and e.imei not in ventas_por_imei
+    }
+    if imeis_sin_venta:
+        imei_col = func.upper(func.trim(models.PlanTarifario.imei))
+        plan_rows = (
+            db.query(
+                imei_col.label("imei"),
+                models.PlanTarifario.linea,
+                models.Usuario.nombre_englobado,
+                models.Usuario.nombre_completo,
+                models.Usuario.username,
+            )
+            .outerjoin(models.Usuario, models.PlanTarifario.empleado_id == models.Usuario.id)
+            .filter(imei_col.in_(list(imeis_sin_venta)))
+            .order_by(models.PlanTarifario.id.desc())
+            .all()
+        )
+        for p in plan_rows:
+            if p.imei not in plan_por_imei:
+                nombre = (p.nombre_englobado or "").strip() or p.nombre_completo or p.username or ""
+                plan_por_imei[p.imei] = {
+                    "numero": (p.linea or "").strip() or None,
+                    "clasificacion": "plan",
+                    "vendedor": nombre.strip().upper(),
+                }
+
+    def _plan(equipo):
+        if equipo.estatus != "vendido" or not equipo.imei:
+            return {}
+        return plan_por_imei.get(equipo.imei.strip().upper()) or {}
+
     return [
         {
             "id": e.id,
@@ -243,12 +281,12 @@ def listar_equipos(
             "fecha_venta": str(e.fecha_venta) if e.fecha_venta is not None else None,
             "fecha_activacion": str(e.fecha_activacion) if e.fecha_activacion is not None else None,
             "fecha_estatus_inicial": str(e.fecha_estatus_inicial) if e.fecha_estatus_inicial is not None else None,
-            "numero_linea": (ventas_por_imei.get(e.imei) or {}).get("numero"),
-            "clasificacion_venta": (ventas_por_imei.get(e.imei) or {}).get("clasificacion"),
+            "numero_linea": (ventas_por_imei.get(e.imei) or _plan(e)).get("numero"),
+            "clasificacion_venta": (ventas_por_imei.get(e.imei) or _plan(e)).get("clasificacion"),
             "cumple_arl": e.cumple_arl,
             "activado": e.activado,
             "estado_activacion": e.estado_activacion,
-            "vendedor": vendedor_por_folio.get(_folio_norm(e)) or "—",
+            "vendedor": vendedor_por_folio.get(_folio_norm(e)) or _plan(e).get("vendedor") or "—",
         }
         for e in equipos
     ]
