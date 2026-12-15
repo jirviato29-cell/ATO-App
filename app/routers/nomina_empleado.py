@@ -233,21 +233,12 @@ def mi_recibo_pdf(
 
 # ── Detalle del recibo (solo lectura, no afecta el cálculo de nómina) ─────────
 
-_EXTRA_POR_TIPO = {"Contado": 10, "Paguitos": 110, "Pajoy": 100}
-
-
 def _comision_unitaria(v) -> float:
     """Misma fórmula que services.calcular_totales_comisiones."""
+    from app.services import comision_unitaria_telefono, _abajo_del_precio
     base = float(getattr(getattr(v, "comision_obj", None), "cantidad", 0) or 0)
     if v.tipo_producto == "telefono":
-        tipo = v.tipo_venta or ""
-        if tipo == "Contado" and base > 0:
-            return base
-        # Vendido abajo del precio (comision_id=None y comision_monto=0): $0,
-        # igual que services._abajo_del_precio. Con monto NULL, los $10 de siempre.
-        if v.comision_monto is not None and v.comision_monto == 0 and v.comision_id is None:
-            return 0.0
-        return base + _EXTRA_POR_TIPO.get(tipo, 0)
+        return comision_unitaria_telefono(base, v.tipo_venta, _abajo_del_precio(v))
     return base
 
 

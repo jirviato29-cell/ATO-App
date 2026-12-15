@@ -7,6 +7,7 @@ from app.config import get_current_user
 from app.congelamiento import aplicar_congelamiento, dias_congelados_batch
 from app.database import get_db
 from app.utilidades import verificar_rol_requerido
+from app.services import comision_unitaria_telefono
 
 
 
@@ -112,12 +113,6 @@ def calcular_comisiones(db, empleado_id, inicio, fin):
     total_telefonos = 0
     total_chips = 0
 
-    comisiones_por_tipo = {
-        "contado": 10,
-        "paguitos": 110,
-        "pajoy": 100
-    }
-
     # Una sola llamada por request, nunca dentro de los bucles de abajo.
     congelados = dias_congelados_batch(db, [empleado_id], inicio, fin).get(empleado_id, set())
     fechas_congeladas = set()
@@ -131,14 +126,11 @@ def calcular_comisiones(db, empleado_id, inicio, fin):
         esta_congelado = v.fecha in congelados if v.fecha else False
 
         if getattr(v, "tipo_producto", "") == "telefono":
-            if tipo_venta == "contado" and comision_base > 0:
-                comision_total = comision_base * cantidad
-            elif v.comision_monto is not None and v.comision_monto == 0 and v.comision_id is None:
-                # Vendido abajo del precio: sin los $10 de Contado.
-                comision_total = 0
-            else:
-                comision_extra = comisiones_por_tipo.get(tipo_venta, 0)
-                comision_total = (comision_base + comision_extra) * cantidad
+            # Una sola comision por telefono: PayJoy, Paguitos, la lista o los $10.
+            abajo = v.comision_monto is not None and v.comision_monto == 0 and v.comision_id is None
+            comision_total = comision_unitaria_telefono(
+                comision_base, tipo_venta, abajo
+            ) * cantidad
             comision_total, congelado = aplicar_congelamiento(comision_total, esta_congelado)
             if congelado:
                 fechas_congeladas.add(v.fecha)
