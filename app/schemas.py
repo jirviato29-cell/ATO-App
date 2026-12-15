@@ -289,6 +289,10 @@ class VentaResponse(VentaCreate):
     fecha_devolucion: Optional[date] = None
     monto_devuelto: Optional[float] = None
     es_pago_dividido: Optional[bool] = False
+    comision_id: Optional[int] = None
+    comision_monto: Optional[float] = None
+    # Comision que paga la nomina por esta venta de telefono (ver models.Venta).
+    comision_telefono: Optional[float] = None
 
     class Config:
 

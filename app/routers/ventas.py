@@ -815,7 +815,7 @@ def obtener_ventas(
 
     query = (
         db.query(models.Venta)
-        .options(joinedload(models.Venta.empleado))
+        .options(joinedload(models.Venta.empleado), joinedload(models.Venta.comision_obj))
     )
 
     # Si viene folio y NO viene fecha, no forzar filtro de fecha (el folio puede ser de cualquier día)
