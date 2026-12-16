@@ -135,7 +135,15 @@ def _borrar(rutas: List[str]) -> None:
 
 
 def _bajar_de_whatsapp(media_id: str) -> Optional[tuple]:
-    """Descarga un archivo del cliente desde WhatsApp. (bytes, content-type) o None si ya no está."""
+    """Archivo del cliente: primero la copia guardada en Storage (whatsapp-archivos);
+    si no está, se baja de WhatsApp. (bytes, content-type) o None si ya no está."""
+    try:
+        from app.whatsapp_archivos import archivo_de_media
+        guardado = archivo_de_media(media_id)
+        if guardado:
+            return guardado[0], (guardado[1] or "").split(";")[0].strip().lower()
+    except Exception:
+        log.info("[buzon] %s no está en Storage; se intenta en WhatsApp", media_id)
     token = _env("BOT_WA_TOKEN")
     if not token:
         return None

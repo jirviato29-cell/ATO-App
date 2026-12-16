@@ -21,6 +21,7 @@ from app.routers.bot_whatsapp import (
     GRAPH_URL, ULTIMO_ERROR_ENVIO, _env, enviar_imagen_media, enviar_texto, guardar_saliente, subir_media,
 )
 from app.utilidades import verificar_rol_requerido
+from app import whatsapp_archivos
 
 router = APIRouter()
 solo_admin = verificar_rol_requerido(models.RolEnum.admin)
@@ -173,7 +174,8 @@ def _conversacion(db: Session, conv_id: int):
 def ver_conversacion(conv_id: int, db: Session = Depends(get_db), _u=Depends(solo_admin)):
     c = _conversacion(db, conv_id)
     mensajes = db.execute(text("""
-        SELECT id, direccion, autor, tipo, texto, media_id, estado_envio, created_at
+        SELECT id, direccion, autor, tipo, texto, media_id, estado_envio, created_at,
+               archivo_ruta, archivo_tipo, archivo_nombre, archivo_error
         FROM bot_mensajes WHERE conversacion_id = :id ORDER BY id ASC
     """), {"id": conv_id}).mappings().all()
     db.execute(text("UPDATE bot_conversaciones SET no_leidos = 0 WHERE id = :id"), {"id": conv_id})
@@ -201,6 +203,11 @@ def ver_conversacion(conv_id: int, db: Session = Depends(get_db), _u=Depends(sol
                 "tipo": m["tipo"],
                 "texto": m["texto"],
                 "media_id": m["media_id"],
+                # guardado = ya esta en nuestro Storage (no depende de WhatsApp)
+                "archivo_guardado": bool(m["archivo_ruta"]),
+                "archivo_perdido": (not m["archivo_ruta"]) and m["archivo_error"] == "caducado",
+                "archivo_tipo": m["archivo_tipo"],
+                "archivo_nombre": m["archivo_nombre"],
                 "estado_envio": m["estado_envio"],
                 "fecha": _iso(m["created_at"]),
             }
@@ -320,7 +327,7 @@ async def responder_imagen(
     wid = enviar_imagen_media(c["wa_id"], media_id, pie) if media_id else None
     if not media_id and not ULTIMO_ERROR_ENVIO["texto"]:
         ULTIMO_ERROR_ENVIO["texto"] = "error: no se pudo subir la foto"
-    guardar_saliente(db, conv_id, wid, "asesor", "image", pie or TEXTO_SOLO_FOTO, media_id=media_id)
+    fila_id = guardar_saliente(db, conv_id, wid, "asesor", "image", pie or TEXTO_SOLO_FOTO, media_id=media_id)
     db.execute(text("""
         UPDATE bot_conversaciones SET
             estado = CASE WHEN estado = 'bot' THEN 'asesor' ELSE estado END,
@@ -329,6 +336,8 @@ async def responder_imagen(
         WHERE id = :id
     """), {"u": usuario.username, "id": conv_id})
     db.commit()
+    if wid and fila_id:
+        whatsapp_archivos.guardar_bytes(fila_id, datos, tipo)   # copia propia: no caduca
     if not wid:
         raise HTTPException(status_code=502, detail="WhatsApp no aceptó la foto. Revisa el detalle en el chat.")
     return {"ok": True, "wa_message_id": wid, "media_id": media_id}
@@ -439,31 +448,35 @@ def guardar_seguimiento(
 # --------------------------------------------------------------------------
 
 @router.get("/media/{media_id}")
-def ver_media(media_id: str, db: Session = Depends(get_db), _u=Depends(solo_admin)):
-    # Solo se sirven archivos que de verdad llegaron al bot
-    existe = db.execute(text("SELECT 1 FROM bot_mensajes WHERE media_id = :m LIMIT 1"),
-                        {"m": media_id}).first()
-    if not existe:
-        raise HTTPException(status_code=404, detail="Archivo no encontrado")
-    token = _env("BOT_WA_TOKEN")
-    if not token:
-        raise HTTPException(status_code=503, detail="Falta BOT_WA_TOKEN")
-    h = {"Authorization": f"Bearer {token}"}
+def ver_media(media_id: str, _u=Depends(solo_admin)):
+    """Sirve el archivo desde nuestro Storage. Si todavia no se guardo, lo rescata de
+    WhatsApp en ese momento y lo guarda. Solo archivos que de verdad llegaron al bot."""
     try:
-        info = requests.get(f"{GRAPH_URL}/{media_id}", headers=h, timeout=20)
-        if info.status_code >= 300:
-            raise HTTPException(status_code=502, detail="WhatsApp ya no tiene ese archivo (caduca en 30 días)")
-        url = info.json().get("url")
-        archivo = requests.get(url, headers=h, timeout=30)
-        if archivo.status_code >= 300:
-            raise HTTPException(status_code=502, detail="No se pudo descargar el archivo")
-    except requests.RequestException:
-        raise HTTPException(status_code=502, detail="No se pudo descargar el archivo")
-    return Response(
-        content=archivo.content,
-        media_type=archivo.headers.get("Content-Type", "application/octet-stream"),
-        headers={"Cache-Control": "private, max-age=3600"},
-    )
+        archivo = whatsapp_archivos.archivo_de_media(media_id)
+    except whatsapp_archivos.Caducado:
+        raise HTTPException(status_code=410, detail="WhatsApp borró este archivo antes de que se guardara")
+    except Exception:
+        raise HTTPException(status_code=502, detail="No se pudo leer el archivo; intenta de nuevo")
+    if not archivo:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    contenido, tipo, nombre = archivo
+    cabeceras = {"Cache-Control": "private, max-age=3600"}
+    if nombre:
+        seguro = "".join(ch for ch in nombre if ch.isalnum() or ch in "._- ")[:100] or "archivo"
+        cabeceras["Content-Disposition"] = f'inline; filename="{seguro}"'
+    return Response(content=contenido, media_type=tipo, headers=cabeceras)
+
+
+@router.get("/archivos/resumen")
+def resumen_archivos(_u=Depends(solo_admin)):
+    """Cuantos archivos del bot ya estan guardados, cuantos faltan y cuantos se perdieron."""
+    return whatsapp_archivos.resumen()
+
+
+@router.post("/archivos/rescatar")
+def rescatar_archivos(_u=Depends(solo_admin)):
+    """Intenta guardar ya todos los archivos que faltan (el servidor tambien lo hace solo)."""
+    return whatsapp_archivos.rescatar_pendientes()
 
 
 # --------------------------------------------------------------------------

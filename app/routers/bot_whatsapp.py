@@ -40,6 +40,7 @@ from sqlalchemy import text
 
 from app.bot_prompt import PROMPT_BASE, TOOL_RESPONDER
 from app.database import SessionLocal
+from app.whatsapp_archivos import guardar_mensaje as guardar_archivo_mensaje
 
 log = logging.getLogger("uvicorn.error")  # asi los errores salen en el log de Render
 
@@ -107,6 +108,13 @@ def _texto_de_mensaje(msg: dict) -> Optional[str]:
     elif tipo == "location":
         loc = msg.get("location") or {}
         texto = f"[El cliente envió su ubicación: {loc.get('name') or ''} {loc.get('address') or ''}]".strip()
+    elif tipo == "contacts":
+        partes = []
+        for c in msg.get("contacts") or []:
+            nombre = ((c.get("name") or {}).get("formatted_name") or "").strip()
+            tels = ", ".join(t.get("phone") or t.get("wa_id") or "" for t in (c.get("phones") or []) if t)
+            partes.append(" ".join(x for x in (nombre, tels) if x))
+        texto = "[El cliente envió un contacto: " + ("; ".join(p for p in partes if p) or "sin datos") + "]"
     elif tipo == "button":
         texto = (msg.get("button") or {}).get("text", "")
     elif tipo == "interactive":
@@ -332,16 +340,18 @@ def _avisar_asesor(conv_id: int, motivo: str) -> None:
 
 
 def guardar_saliente(db, conv_id: int, wa_message_id: Optional[str], autor: str,
-                     tipo: str, texto: str, media_id: Optional[str] = None) -> None:
-    db.execute(
+                     tipo: str, texto: str, media_id: Optional[str] = None) -> Optional[int]:
+    """Guarda un mensaje que mandamos. Regresa el id de la fila (o None si ya existia)."""
+    return db.execute(
         text("""
             INSERT INTO bot_mensajes (conversacion_id, wa_message_id, direccion, autor, tipo, texto, media_id, estado_envio)
             VALUES (:c, :w, 'saliente', :a, :t, :x, :m, :e)
             ON CONFLICT (wa_message_id) DO NOTHING
+            RETURNING id
         """),
         {"c": conv_id, "w": wa_message_id, "a": autor, "t": tipo, "x": texto, "m": media_id,
          "e": "enviado" if wa_message_id else (ULTIMO_ERROR_ENVIO["texto"] or "error")},
-    )
+    ).scalar()
 
 
 # --------------------------------------------------------------------------
@@ -646,14 +656,19 @@ def registrar_entrante(wa_id: str, nombre: Optional[str], msg: dict) -> Optional
         ).scalar()
         msg_id = db.execute(
             text("""
-                INSERT INTO bot_mensajes (conversacion_id, wa_message_id, direccion, autor, tipo, texto, media_id)
-                VALUES (:c, :w, 'entrante', 'cliente', :t, :x, :m)
+                INSERT INTO bot_mensajes (conversacion_id, wa_message_id, direccion, autor, tipo, texto, media_id,
+                                          contenido)
+                VALUES (:c, :w, 'entrante', 'cliente', :t, :x, :m, CAST(:raw AS jsonb))
                 ON CONFLICT (wa_message_id) DO NOTHING
                 RETURNING id
             """),
             {"c": conv_id, "w": wa_message_id, "t": msg.get("type") or "text",
-             "x": texto, "m": _media_id(msg)},
+             "x": texto, "m": _media_id(msg), "raw": json.dumps(msg, ensure_ascii=False)},
         ).scalar()
+        if msg_id and _media_id(msg):
+            # Se guarda el archivo ya (Meta lo borra a las ~2 semanas)
+            db.commit()
+            guardar_archivo_mensaje(msg_id)
         db.commit()
         if texto is None:  # reacciones: se guardan pero no se contestan
             return None

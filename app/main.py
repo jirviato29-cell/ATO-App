@@ -34,6 +34,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.on_event("startup")
+def _rescatar_archivos_whatsapp():
+    # Guarda en Storage las fotos/audios del bot que aun no esten guardados (ver app/whatsapp_archivos.py)
+    from app.whatsapp_archivos import iniciar_rescate
+    iniciar_rescate()
+
+
 @app.get("/")
 def health_check():
     return {"status": "ok"}
