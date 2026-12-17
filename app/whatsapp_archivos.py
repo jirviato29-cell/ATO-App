@@ -195,8 +195,8 @@ def guardar_mensaje(msg_id: int) -> str:
         db.close()
 
 
-def guardar_bytes(msg_id: Optional[int], contenido: bytes, tipo: str) -> str:
-    """Guarda un archivo que ya tenemos en mano (p. ej. la foto que mandó el asesor)."""
+def guardar_bytes(msg_id: Optional[int], contenido: bytes, tipo: str, nombre: Optional[str] = None) -> str:
+    """Guarda un archivo que ya tenemos en mano (p. ej. la foto o el PDF que mandó el asesor)."""
     if not msg_id or not contenido:
         return "sin_archivo"
     tipo = _tipo_limpio(tipo)
@@ -206,7 +206,7 @@ def guardar_bytes(msg_id: Optional[int], contenido: bytes, tipo: str) -> str:
                           {"id": msg_id}).mappings().first()
         if not fila:
             return "sin_archivo"
-        ruta = _ruta(fila["conversacion_id"], msg_id, fila["media_id"], tipo, None)
+        ruta = _ruta(fila["conversacion_id"], msg_id, fila["media_id"], tipo, nombre)
         try:
             _subir(ruta, contenido, tipo)
         except Exception as e:
@@ -215,6 +215,9 @@ def guardar_bytes(msg_id: Optional[int], contenido: bytes, tipo: str) -> str:
             log.exception("[wa-archivos] Falló la subida de %s", ruta)
             return "error"
         _marcar_guardado(db, msg_id, ruta, tipo, len(contenido))
+        if nombre:
+            db.execute(text("UPDATE bot_mensajes SET archivo_nombre = :n WHERE id = :id"),
+                       {"n": nombre[:200], "id": msg_id})
         db.commit()
         return "guardado"
     except Exception:
