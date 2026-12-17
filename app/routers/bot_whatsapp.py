@@ -209,6 +209,13 @@ def enviar_imagen_media(wa_id: str, media_id: str, pie: str = "") -> Optional[st
     return _enviar({"to": wa_id, "type": "image", "image": imagen})
 
 
+def enviar_documento_media(wa_id: str, media_id: str, nombre: str, pie: str = "") -> Optional[str]:
+    documento = {"id": media_id, "filename": nombre}
+    if pie:
+        documento["caption"] = pie
+    return _enviar({"to": wa_id, "type": "document", "document": documento})
+
+
 def marcar_leido(wa_message_id: str) -> None:
     _enviar({"status": "read", "message_id": wa_message_id})
 

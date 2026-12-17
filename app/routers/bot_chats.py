@@ -18,7 +18,8 @@ from sqlalchemy.orm import Session
 from app import models
 from app.database import get_db
 from app.routers.bot_whatsapp import (
-    GRAPH_URL, ULTIMO_ERROR_ENVIO, _env, enviar_imagen_media, enviar_texto, guardar_saliente, subir_media,
+    GRAPH_URL, ULTIMO_ERROR_ENVIO, _env, enviar_documento_media, enviar_imagen_media, enviar_texto,
+    guardar_saliente, subir_media,
 )
 from app.utilidades import verificar_rol_requerido
 from app import whatsapp_archivos
@@ -33,6 +34,8 @@ FOTO_ENTRADA_MAX = 20 * 1024 * 1024   # lo que aceptamos de la pantalla
 FOTO_WA_MAX = 5 * 1024 * 1024         # lo maximo que WhatsApp acepta por foto
 FOTO_LADO_MAX = 2560
 TEXTO_SOLO_FOTO = "📷 Foto"
+PDF_MAX = 50 * 1024 * 1024            # lo que cabe en nuestro Storage (WhatsApp acepta hasta 100 MB)
+NOMBRE_PDF_MAXIMO = 120
 ESTADOS = ("bot", "asesor", "cerrado")
 # Seguimiento del tramite (lo pone el equipo a mano). Clave -> texto en pantalla.
 SEGUIMIENTOS = {
@@ -341,6 +344,65 @@ async def responder_imagen(
     if not wid:
         raise HTTPException(status_code=502, detail="WhatsApp no aceptó la foto. Revisa el detalle en el chat.")
     return {"ok": True, "wa_message_id": wid, "media_id": media_id}
+
+
+def _nombre_pdf(nombre: Optional[str]) -> str:
+    """Nombre con el que le llega el PDF al cliente: sin carpetas ni caracteres raros y con .pdf."""
+    base = (nombre or "").replace("\\", "/").rsplit("/", 1)[-1]
+    base = "".join(ch for ch in base if ch.isprintable() and ch not in '<>:"|?*').strip()
+    if base.lower().endswith(".pdf"):
+        base = base[:-4]
+    base = base.strip(" .")
+    base = (base or "documento")[: NOMBRE_PDF_MAXIMO - 4]
+    return f"{base}.pdf"
+
+
+@router.post("/conversaciones/{conv_id}/documento")
+async def responder_documento(
+    conv_id: int,
+    archivo: UploadFile = File(...),
+    texto: str = Form(""),
+    db: Session = Depends(get_db),
+    usuario: models.Usuario = Depends(solo_admin),
+):
+    """Manda un PDF al cliente (contrato, cotización...), con un texto opcional."""
+    pie = (texto or "").strip()
+    if len(pie) > PIE_MAXIMO:
+        raise HTTPException(status_code=400, detail=f"El texto del documento es muy largo (máximo {PIE_MAXIMO} caracteres)")
+    contenido = await archivo.read(PDF_MAX + 1)
+    if not contenido:
+        raise HTTPException(status_code=400, detail="El archivo está vacío")
+    if len(contenido) > PDF_MAX:
+        raise HTTPException(status_code=400, detail="El PDF pesa más de 50 MB")
+    if not contenido[:1024].lstrip().startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="El archivo no es un PDF válido")
+    nombre = _nombre_pdf(archivo.filename)
+    c = _conversacion(db, conv_id)
+    if not _ventana_abierta(c["ultimo_entrante"]):
+        raise HTTPException(
+            status_code=409,
+            detail="Ya pasaron más de 24 horas desde el último mensaje del cliente. "
+                   "WhatsApp no deja escribirle hasta que él vuelva a escribir.",
+        )
+    tipo = "application/pdf"
+    media_id = subir_media(contenido, tipo, nombre)
+    wid = enviar_documento_media(c["wa_id"], media_id, nombre, pie) if media_id else None
+    if not media_id and not ULTIMO_ERROR_ENVIO["texto"]:
+        ULTIMO_ERROR_ENVIO["texto"] = "error: no se pudo subir el PDF"
+    fila_id = guardar_saliente(db, conv_id, wid, "asesor", "document", pie or f"📄 {nombre}", media_id=media_id)
+    db.execute(text("""
+        UPDATE bot_conversaciones SET
+            estado = CASE WHEN estado = 'bot' THEN 'asesor' ELSE estado END,
+            atendido_por = :u, no_leidos = 0,
+            ultimo_mensaje_at = NOW(), updated_at = NOW()
+        WHERE id = :id
+    """), {"u": usuario.username, "id": conv_id})
+    db.commit()
+    if wid and fila_id:
+        whatsapp_archivos.guardar_bytes(fila_id, contenido, tipo, nombre)   # copia propia: no caduca
+    if not wid:
+        raise HTTPException(status_code=502, detail="WhatsApp no aceptó el PDF. Revisa el detalle en el chat.")
+    return {"ok": True, "wa_message_id": wid, "media_id": media_id, "nombre": nombre}
 
 
 class CambioEstado(BaseModel):
