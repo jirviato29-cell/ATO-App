@@ -237,6 +237,8 @@ MOTIVOS_AVISO = {
     "caso_especial": "tiene un caso especial",
     "persona": "pide hablar con una persona",
     "fuera_de_zona": "vive fuera de la zona de entrega",
+    "entrega": "quiere quedar en día, hora o lugar de entrega",
+    "promesa": "el bot dijo que lo atendería una persona",
     "nuevo_mensaje": "te escribió de nuevo",
 }
 
@@ -650,7 +652,9 @@ def registrar_entrante(wa_id: str, nombre: Optional[str], msg: dict) -> Optional
                 ON CONFLICT (wa_id) DO UPDATE SET
                     nombre_perfil = COALESCE(EXCLUDED.nombre_perfil, bot_conversaciones.nombre_perfil),
                     no_leidos = bot_conversaciones.no_leidos + 1,
-                    estado = CASE WHEN bot_conversaciones.estado = 'cerrado' THEN 'bot'
+                    -- Un chat cerrado NO regresa al bot: le toca a una persona.
+                    -- El bot solo vuelve si alguien pica "Regresar al bot".
+                    estado = CASE WHEN bot_conversaciones.estado = 'cerrado' THEN 'asesor'
                                   ELSE bot_conversaciones.estado END,
                     -- Si el cliente vuelve a escribir, el chat sale del archivo
                     archivado = FALSE,
@@ -686,6 +690,96 @@ def registrar_entrante(wa_id: str, nombre: Optional[str], msg: dict) -> Optional
         return None
     finally:
         db.close()
+
+
+# --------------------------------------------------------------------------
+# Candado: el bot no promete cosas que solo una persona puede cumplir
+# --------------------------------------------------------------------------
+
+import re as _re
+
+# Si el bot escribe algo asi, el chat pasa a una persona aunque el modelo no lo marque.
+# Frases donde el bot dice que una persona lo va a atender: estan bien solo si de verdad
+# se le pasa el chat a una persona.
+_DICE_PERSONA = [
+    r"\bte (atiende|atender[aá]|contacta|contactar[aá]|marca|marcar[aá]|llama|llamar[aá]|escribe|escribir[aá]) "
+    r"(un|una|nuestr[oa]|alguien|el asesor|la asesora|el equipo)\b",
+    r"\bte (paso|comunico|canalizo) con\b",
+    r"\b(un|una|el|la|nuestr[oa]) (asesor|asesora|compañer[oa]|ejecutiv[oa]) te\b",
+]
+# Entregas, visitas y citas: el bot nunca las puede prometer (nadie se entera).
+_PROMETE_CITA = [
+    r"\b(pasamos|pasaremos|vamos|iremos) por (ti|usted)\b",
+    r"\bpara ir por (ti|usted)\b",
+    r"\b(pasamos|pasaremos|llegamos|llegaremos) (a|hasta) (tu|su) (casa|trabajo|domicilio|direcci[oó]n)",
+    r"\b(hoy|mañana) pasamos\b",
+    r"\bte (localizamos|buscamos|ubicamos|localizaremos)\b",
+    r"\bte (lo|la|los|las) (llevamos|llevaremos|entregamos|entregaremos) (hoy|mañana|el (lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo))",
+    r"\b(nos vemos|te vemos|te esperamos|lo esperamos|la esperamos) (hoy|mañana|el (lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo))",
+    r"\bte (confirmamos|confirmaremos|confirma|confirmar[aá]) (la |el )?(hora|d[ií]a|fecha|zona|entrega)",
+]
+_PROMESAS = _DICE_PERSONA + _PROMETE_CITA
+
+MENSAJE_PASO_A_PERSONA = "¡Claro! Permíteme un momento, te atiende un asesor de ATO para confirmarte 😊"
+
+
+def _limpiar_para_revisar(texto: str) -> str:
+    t = (texto or "").lower()
+    # Esto si lo dice el bot por instruccion (los colores los confirma el asesor con la cotizacion)
+    return _re.sub(r"te confirmar?[aá]? (los |el )?colou?r(es)?", "", t)
+
+
+def promete_cita(texto: str) -> bool:
+    t = _limpiar_para_revisar(texto)
+    return any(_re.search(p, t) for p in _PROMETE_CITA)
+
+
+def promete_persona(texto: str) -> bool:
+    t = _limpiar_para_revisar(texto)
+    return any(_re.search(p, t) for p in _PROMESAS)
+
+
+def revisar_promesas(resultado: dict) -> dict:
+    """Si el bot promete una entrega, visita o cita, no se manda eso: se manda que lo
+    atiende un asesor y se le pasa el chat. Si dice que lo atiende una persona, se pasa."""
+    texto_bot = " ".join(m for m in (resultado.get("mensajes") or []) if m)
+    if promete_cita(texto_bot):
+        r = dict(resultado)
+        r["mensajes"] = [MENSAJE_PASO_A_PERSONA]
+        r["imagen_planes"] = "ninguna"
+        if not r.get("pasar_a_asesor"):
+            r["pasar_a_asesor"] = True
+            r["motivo"] = "entrega"
+        return r
+    if not resultado.get("pasar_a_asesor") and promete_persona(texto_bot):
+        r = dict(resultado)
+        r["pasar_a_asesor"] = True
+        r["motivo"] = "promesa"
+        return r
+    return resultado
+
+
+def _sigue_siendo_del_bot(db, conv_id: int, msg_id: int) -> bool:
+    """Se revisa otra vez justo antes de mandar: mientras Claude pensaba, alguien pudo
+    tomar o cerrar el chat, contestarle al cliente, o el cliente pudo escribir otra vez."""
+    fila = db.execute(
+        text("""
+            SELECT c.estado,
+                   (SELECT MAX(id) FROM bot_mensajes m
+                     WHERE m.conversacion_id = c.id AND m.direccion = 'entrante') AS ultimo_entrante,
+                   (SELECT MAX(id) FROM bot_mensajes m
+                     WHERE m.conversacion_id = c.id AND m.direccion = 'saliente') AS ultimo_saliente
+            FROM bot_conversaciones c WHERE c.id = :c
+        """),
+        {"c": conv_id},
+    ).mappings().first()
+    if not fila or fila["estado"] != "bot":
+        return False
+    if fila["ultimo_entrante"] != msg_id:
+        return False
+    if fila["ultimo_saliente"] and fila["ultimo_saliente"] > msg_id:
+        return False
+    return True
 
 
 def responder_si_toca(msg_id: int, wa_message_id: str) -> None:
@@ -732,6 +826,18 @@ def responder_si_toca(msg_id: int, wa_message_id: str) -> None:
             return
         resultado = _validar_datos_completos(db, conv_id, datos, resultado)
 
+        # El bot no puede prometer entregas o citas, ni decir que lo atiende una persona
+        # sin que de verdad se le pase el chat.
+        revisado = revisar_promesas(resultado)
+        if revisado is not resultado:
+            log.info("[bot-whatsapp] Conv %s: el bot prometio algo que solo una persona cumple; se pasa el chat", conv_id)
+            resultado = revisado
+
+        db.rollback()  # suelta la lectura anterior para ver el estado de este momento
+        if not _sigue_siendo_del_bot(db, conv_id, msg_id):
+            log.info("[bot-whatsapp] Conv %s: una persona tomo el chat mientras el bot pensaba; no se manda", conv_id)
+            return
+
         marcar_leido(wa_message_id)
 
         mensajes = [m for m in (resultado.get("mensajes") or []) if m and m.strip()][:2]
@@ -755,7 +861,9 @@ def responder_si_toca(msg_id: int, wa_message_id: str) -> None:
                 UPDATE bot_conversaciones SET
                     paso = :paso,
                     datos = datos || CAST(:nuevos AS jsonb),
-                    estado = CASE WHEN :pasar THEN 'asesor' ELSE estado END,
+                    estado = CASE WHEN :pasar OR estado <> 'bot' THEN
+                                      CASE WHEN estado = 'cerrado' THEN 'cerrado' ELSE 'asesor' END
+                                  ELSE estado END,
                     datos_completos = datos_completos OR :completos,
                     no_leidos = CASE WHEN :pasar THEN no_leidos ELSE 0 END,
                     ultimo_mensaje_at = NOW(),

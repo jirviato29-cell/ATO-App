@@ -45,6 +45,13 @@ SEGUIMIENTOS = {
     "rechazado_buro": "Rechazado por buró",
     "cancelado": "Cancelado",
 }
+# El bot escribio despues del primer mensaje de una persona (asesor) en ese chat.
+BOT_TRAS_PERSONA = """EXISTS (
+    SELECT 1 FROM bot_mensajes b
+    WHERE b.conversacion_id = c.id AND b.autor = 'bot'
+      AND b.id > (SELECT MIN(a.id) FROM bot_mensajes a
+                  WHERE a.conversacion_id = c.id AND a.autor = 'asesor')
+)"""
 NOMBRE_MAXIMO = 40
 NOTA_MAXIMA = 500
 CLAVES_EDITABLES = (
@@ -106,6 +113,9 @@ def listar_conversaciones(
         params["estado"] = filtro
     elif filtro == "completos":
         condiciones.append("c.datos_completos")
+    elif filtro == "bot_tras_persona":
+        # Para revisar: el bot contesto despues de que una persona ya habia escrito en el chat
+        condiciones.append(BOT_TRAS_PERSONA)
     if seguimiento == "sin":
         condiciones.append("c.seguimiento IS NULL")
     elif seguimiento in SEGUIMIENTOS:
@@ -120,6 +130,7 @@ def listar_conversaciones(
                c.no_leidos, c.datos->>'motivo_asesor' AS motivo, c.atendido_por,
                c.asignado_a, c.seguimiento, c.seguimiento_nota,
                c.ultimo_mensaje_at, c.archivado, c.archivado_at,
+               {BOT_TRAS_PERSONA} AS bot_tras_persona,
                u.texto AS ultimo_texto, u.autor AS ultimo_autor,
                (SELECT MAX(created_at) FROM bot_mensajes e
                  WHERE e.conversacion_id = c.id AND e.direccion = 'entrante') AS ultimo_entrante
@@ -152,6 +163,7 @@ def listar_conversaciones(
             "ventana_abierta": _ventana_abierta(f["ultimo_entrante"]),
             "archivado": f["archivado"],
             "archivado_at": _iso(f["archivado_at"]),
+            "bot_tras_persona": bool(f["bot_tras_persona"]),
         }
         for f in filas
     ]
@@ -495,14 +507,17 @@ def guardar_seguimiento(
     asignado = _limpio(body.asignado_a, NOMBRE_MAXIMO, "Quién atiende")
     nota = _limpio(body.nota, NOTA_MAXIMA, "Nota")
     _conversacion(db, conv_id)
-    db.execute(text("""
+    estado = db.execute(text("""
         UPDATE bot_conversaciones SET
             asignado_a = :a, seguimiento = :s, seguimiento_nota = :n,
-            seguimiento_por = :u, seguimiento_at = NOW(), updated_at = NOW()
+            seguimiento_por = :u, seguimiento_at = NOW(), updated_at = NOW(),
+            -- Si ya hay alguien que lo atiende, el bot deja de contestar ese chat
+            estado = CASE WHEN :a IS NOT NULL AND estado = 'bot' THEN 'asesor' ELSE estado END
         WHERE id = :id
-    """), {"a": asignado, "s": seg, "n": nota, "u": usuario.username, "id": conv_id})
+        RETURNING estado
+    """), {"a": asignado, "s": seg, "n": nota, "u": usuario.username, "id": conv_id}).scalar()
     db.commit()
-    return {"ok": True, "asignado_a": asignado, "seguimiento": seg, "seguimiento_nota": nota}
+    return {"ok": True, "asignado_a": asignado, "seguimiento": seg, "seguimiento_nota": nota, "estado": estado}
 
 
 # --------------------------------------------------------------------------
