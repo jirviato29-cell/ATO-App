@@ -41,6 +41,13 @@ def _rescatar_archivos_whatsapp():
     iniciar_rescate()
 
 
+@app.on_event("startup")
+def _limpieza_incubadora_7meses():
+    # Cada día a las 6:00 am (México) quita de Incubadora lo que cumplió 7 meses (ver app/incubadora_7meses.py)
+    from app.incubadora_7meses import iniciar
+    iniciar()
+
+
 @app.get("/")
 def health_check():
     return {"status": "ok"}
