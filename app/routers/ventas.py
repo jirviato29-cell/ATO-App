@@ -1952,6 +1952,9 @@ def validar_chip(
             raise HTTPException(status_code=400, detail="Debe proporcionar una comisión para chip Activacion")
         chip.comision = data.comision_manual
     else:
+        # Lo vendido antes del cambio se sigue validando con la tarifa anterior.
+        comision_porta_b63 = 25 if chip.fecha and chip.fecha >= date(2026, 12, 22) else 50
+
         # Comisiones usando rangos (min, max)
         comisiones_por_chip = {
             # Desde 2026-11-12: $15 fijo, sin importar la recarga (antes 15/20/30
@@ -1965,8 +1968,9 @@ def validar_chip(
                 ((51, 100), 10),
                 ((101, 150), 10)
             ],
+            # Ventas desde 2026-12-22: $25 (antes $50).
             "Portabilidad": [
-                ((0, 500), 50),
+                ((0, 500), comision_porta_b63),
                 
             ],
             "Chip Cero/Libre": [
@@ -1997,8 +2001,9 @@ def validar_chip(
                 ((0, 9999), 50),
             ],
 
+            # Solo módulos ATO (Cadenas ya salió arriba). Desde 2026-12-22: $25 (antes $50).
             "Boletin 63": [
-                ((0, 9999), 50),
+                ((0, 9999), comision_porta_b63),
             ],
 
         }
