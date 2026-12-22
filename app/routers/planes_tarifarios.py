@@ -9,6 +9,7 @@ from app import models, schemas
 from app.database import get_db
 from app.routers.usuarios import get_current_user
 from app.routers.kardex import registrar_kardex
+from app.routers.planes_documentacion import cambiar_revision
 from app.utilidades import mismo_folio
 
 router = APIRouter()
@@ -431,13 +432,12 @@ def marcar_contrato_listo(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user),
 ):
-    plan = db.query(models.PlanTarifario).filter(models.PlanTarifario.id == plan_id).first()
-    if not plan:
-        raise HTTPException(status_code=404, detail="Plan no encontrado")
-    plan.contrato_listo = contrato_listo
-    db.commit()
-    db.refresh(plan)
-    return {"id": plan.id, "contrato_listo": plan.contrato_listo}
+    # LISTO = documentación revisada por administración. Para ponerlo se exigen los 4 documentos;
+    # quitarlo regresa el plan a DOCUMENTACIÓN.
+    if current_user.rol != models.RolEnum.admin:
+        raise HTTPException(status_code=403, detail="Solo administración puede marcar el plan como listo")
+    cambiar_revision(db, plan_id, contrato_listo)
+    return {"id": plan_id, "contrato_listo": contrato_listo}
 
 
 @router.put("/{plan_id}", response_model=schemas.PlanTarifarioResponse)
@@ -455,6 +455,8 @@ def editar_plan_tarifario(
     campos = datos.dict(exclude_unset=True)
     campos.pop("equipo", None)
     campos.pop("monto_pago_inicial", None)
+    # LISTO solo se mueve al revisar la documentación
+    campos.pop("contrato_listo", None)
     for k, v in campos.items():
         setattr(plan, k, v)
 
