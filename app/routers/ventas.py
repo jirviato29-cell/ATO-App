@@ -1955,6 +1955,11 @@ def validar_chip(
         # Lo vendido antes del cambio se sigue validando con la tarifa anterior.
         comision_porta_b63 = 25 if chip.fecha and chip.fecha >= date(2026, 12, 22) else 50
 
+        express_fijo = bool(
+            chip.fecha and chip.fecha >= date(2026, 12, 22)
+            and chip.empleado and chip.empleado.modulo_id != 7
+        )
+
         # Comisiones usando rangos (min, max)
         comisiones_por_chip = {
             # Desde 2026-11-12: $15 fijo, sin importar la recarga (antes 15/20/30
@@ -1963,7 +1968,9 @@ def validar_chip(
                 ((0, float("inf")), 15),
             ],
             # Desde 2026-11-12: $101-150 paga $10 (antes $30).
-            "Chip Express": [
+            # Módulos ATO, ventas desde 2026-12-22: $10 siempre, sin importar la recarga.
+            # Cadenas y ventas anteriores siguen con los rangos.
+            "Chip Express": [((0, float("inf")), 10)] if express_fijo else [
                 ((0, 50), 5),
                 ((51, 100), 10),
                 ((101, 150), 10)
