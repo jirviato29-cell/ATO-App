@@ -1,17 +1,18 @@
 """DOCUMENTACIÓN de planes tarifarios.
 
 Prefijo: /planes-documentacion
-Tabla: planes_documentos (migrations/007_planes_documentos.sql). Bucket PRIVADO planes-documentos.
+Tablas: planes_documentos y planes_palomitas (migrations/007_planes_documentos.sql). Bucket PRIVADO planes-documentos.
 
 - Quien vendió el plan (asesor o encargado) sube INE frente, INE reverso, contrato y hoja de buró.
   Una persona puede tener varias cuentas (una por módulo): se agrupan por nombre_englobado.
-- Administración revisa: aprueba el plan completo o regresa un documento con su motivo.
-- Aprobar = planes_tarifarios.contrato_listo = true. Hasta entonces el plan NO sale en PLANES.
+- Administración puede regresar un documento con su motivo, y pone 3 palomitas:
+  documentos revisados, entregado en físico, y CAD sellado y recibido.
+- Con las 3: planes_tarifarios.contrato_listo = true. Hasta entonces el plan NO sale en PLANES.
 """
 import logging
 import os
 import uuid
-from typing import List, Optional
+from typing import List, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,7 +32,7 @@ log = logging.getLogger("uvicorn.error")
 BUCKET = "planes-documentos"
 ARCHIVO_MAXIMO = 10 * 1024 * 1024
 URL_FIRMADA_SEGUNDOS = 3600
-APROBADOS_VISIBLES = 20   # planes ya revisados que se le siguen mostrando a quien vendió
+LISTOS_VISIBLES = 20   # planes ya listos que se le siguen mostrando a quien vendió
 
 DOCUMENTOS = {
     "ine_frente": "INE frente",
@@ -48,6 +49,12 @@ _CLAVE_SQL = "COALESCE(NULLIF(UPPER(TRIM(u.nombre_englobado)), ''), UPPER(TRIM(u
 class RechazoBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     motivo: str = Field(..., max_length=300)
+
+
+class PalomitaBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cual: Literal["documentos", "fisico", "cad"]
+    puesta: bool
 
 
 def solo_admin(usuario: models.Usuario = Depends(get_current_user)) -> models.Usuario:
@@ -72,18 +79,46 @@ def faltantes(db: Session, plan_id: int) -> List[str]:
     return [nombre for tipo, nombre in DOCUMENTOS.items() if tipo not in buenos]
 
 
-def cambiar_revision(db: Session, plan_id: int, listo: bool) -> None:
-    """Único camino para mover contrato_listo. Bloquea la fila para que no se cruce con una subida."""
+def _bloquear_plan(db: Session, plan_id: int):
+    """Bloquea el plan para que no se crucen palomitas, subidas y aprobaciones."""
     fila = db.execute(text(
-        "SELECT id FROM planes_tarifarios WHERE id = :p FOR UPDATE"), {"p": plan_id}).first()
+        "SELECT id, COALESCE(contrato_listo, false) AS listo FROM planes_tarifarios WHERE id = :p FOR UPDATE"),
+        {"p": plan_id}).first()
     if not fila:
         raise HTTPException(status_code=404, detail="Plan no encontrado")
-    if listo:
+    return fila
+
+
+def poner_palomita(db: Session, plan_id: int, cual: str, puesta: bool, admin_id: int) -> bool:
+    """Pone o quita una palomita. Con las 3 puestas el plan queda LISTO. Regresa si quedó LISTO."""
+    plan = _bloquear_plan(db, plan_id)
+    if plan.listo:
+        raise HTTPException(status_code=400, detail="Este plan ya está LISTO; regrésalo desde PLANES para cambiarlo")
+    if cual == "documentos" and puesta:
         faltan = faltantes(db, plan_id)
         if faltan:
-            raise HTTPException(status_code=400, detail="No se puede aprobar, falta: " + ", ".join(faltan))
-    db.execute(text("UPDATE planes_tarifarios SET contrato_listo = :l WHERE id = :p"),
-               {"l": listo, "p": plan_id})
+            raise HTTPException(status_code=400, detail="No se puede palomear, falta: " + ", ".join(faltan))
+    # cual viene validado por PalomitaBody (solo 3 valores): no es texto libre
+    db.execute(text(f"""
+        INSERT INTO planes_palomitas (plan_id, {cual}_at, {cual}_por)
+        VALUES (:p, CASE WHEN :v THEN NOW() END, CASE WHEN :v THEN CAST(:u AS integer) END)
+        ON CONFLICT (plan_id) DO UPDATE SET {cual}_at = EXCLUDED.{cual}_at, {cual}_por = EXCLUDED.{cual}_por
+    """), {"p": plan_id, "v": puesta, "u": admin_id})
+    listo = bool(db.execute(text("""
+        UPDATE planes_tarifarios p SET contrato_listo = true FROM planes_palomitas k
+        WHERE p.id = :p AND k.plan_id = p.id
+          AND k.documentos_at IS NOT NULL AND k.fisico_at IS NOT NULL AND k.cad_at IS NOT NULL
+    """), {"p": plan_id}).rowcount)
+    db.commit()
+    return listo
+
+
+def regresar_plan(db: Session, plan_id: int) -> None:
+    """Saca el plan de PLANES. Quita la palomita de documentos; las de físico y CAD se conservan."""
+    _bloquear_plan(db, plan_id)
+    db.execute(text("UPDATE planes_tarifarios SET contrato_listo = false WHERE id = :p"), {"p": plan_id})
+    db.execute(text("UPDATE planes_palomitas SET documentos_at = NULL, documentos_por = NULL WHERE plan_id = :p"),
+               {"p": plan_id})
     db.commit()
 
 
@@ -119,13 +154,14 @@ def resumen(db: Session = Depends(get_db), usuario: models.Usuario = Depends(sol
     """Globito del menú. Vendedor: planes con algo por subir. Admin: planes completos por revisar."""
     admin = es_admin(usuario)
     filas = db.execute(text(f"""
-        SELECT COALESCE(p.contrato_listo, false) AS listo,
+        SELECT COALESCE(p.contrato_listo, false) AS listo, k.documentos_at IS NOT NULL AS revisado,
                (SELECT COUNT(*) FROM planes_documentos d
                 WHERE d.plan_id = p.id AND d.motivo_rechazo IS NULL) AS buenos
         FROM planes_tarifarios p LEFT JOIN usuarios u ON u.id = p.empleado_id
+        LEFT JOIN planes_palomitas k ON k.plan_id = p.id
         WHERE :admin OR {_CLAVE_SQL} = :clave
     """), {"admin": admin, "clave": clave_de(usuario)}).all()
-    pendientes = [f for f in filas if not f.listo]
+    pendientes = [f for f in filas if not f.listo and not f.revisado]
     completos = sum(1 for f in pendientes if f.buenos >= len(DOCUMENTOS))
     return {
         "es_admin": admin,
@@ -141,13 +177,15 @@ def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo
     le salen sus últimos planes ya aprobados que pasaron por aquí."""
     admin = es_admin(usuario)
     base = f"""
-        SELECT p.*, {_CLAVE_SQL} AS vendedor, m.nombre AS modulo
+        SELECT p.*, {_CLAVE_SQL} AS vendedor, m.nombre AS modulo,
+               k.documentos_at, k.fisico_at, k.cad_at
         FROM planes_tarifarios p
         LEFT JOIN usuarios u ON u.id = p.empleado_id
         LEFT JOIN modulos m ON m.id = p.modulo_id
+        LEFT JOIN planes_palomitas k ON k.plan_id = p.id
         WHERE (:admin OR {_CLAVE_SQL} = :clave)
     """
-    params = {"admin": admin, "clave": clave_de(usuario), "lim": APROBADOS_VISIBLES}
+    params = {"admin": admin, "clave": clave_de(usuario), "lim": LISTOS_VISIBLES}
     planes = list(db.execute(text(
         base + " AND COALESCE(p.contrato_listo, false) = false ORDER BY p.id DESC"), params).mappings())
     if not admin:
@@ -179,14 +217,18 @@ def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo
             "precio_equipo": float(p["precio_equipo"]) if p["precio_equipo"] is not None else None,
             "monto_pago_inicial": float(p["monto_pago_inicial"] or 0),
             "documentos": por_plan.get(p["id"], {}),
+            "palomitas": {c: p[f"{c}_at"].isoformat() if p[f"{c}_at"] else None
+                          for c in ("documentos", "fisico", "cad")},
         } for p in planes],
     }
 
 
-@router.post("/{plan_id}/aprobar")
-def aprobar(plan_id: int, db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo_admin)):
-    cambiar_revision(db, plan_id, True)
-    return {"ok": True, "id": plan_id}
+@router.post("/{plan_id}/palomita")
+def palomita(
+    plan_id: int, body: PalomitaBody,
+    db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo_admin),
+):
+    return {"ok": True, "listo": poner_palomita(db, plan_id, body.cual, body.puesta, usuario.id)}
 
 
 @router.post("/{plan_id}/{tipo}/regresar")
@@ -197,14 +239,16 @@ def regresar(
     motivo = body.motivo.strip()
     if not motivo:
         raise HTTPException(status_code=400, detail="Escribe qué está mal en el documento")
+    _bloquear_plan(db, plan_id)
     r = db.execute(text("""
         UPDATE planes_documentos d SET motivo_rechazo = :m
         FROM planes_tarifarios p
         WHERE d.plan_id = :p AND d.tipo = :t AND p.id = d.plan_id AND COALESCE(p.contrato_listo, false) = false
+          AND NOT EXISTS (SELECT 1 FROM planes_palomitas k WHERE k.plan_id = d.plan_id AND k.documentos_at IS NOT NULL)
     """), {"m": motivo, "p": plan_id, "t": tipo})
     db.commit()
     if not r.rowcount:
-        raise HTTPException(status_code=404, detail="Ese documento no está o el plan ya fue aprobado")
+        raise HTTPException(status_code=404, detail="Ese documento no está o ya tiene la palomita de revisado")
     return {"ok": True}
 
 
@@ -265,14 +309,15 @@ def subir(
 
 
 def _validar_dueno(db: Session, plan_id: int, usuario: models.Usuario, bloquear: bool = False) -> int:
-    """Solo quien vendió el plan sube, y solo mientras no esté aprobado. Regresa el id del usuario."""
+    """Solo quien vendió el plan sube, y solo mientras no estén revisados los documentos. Regresa el id del usuario."""
     p = db.execute(text(f"""
-        SELECT COALESCE(p.contrato_listo, false) AS listo, {_CLAVE_SQL} AS vendedor
+        SELECT COALESCE(p.contrato_listo, false) OR k.documentos_at IS NOT NULL AS listo, {_CLAVE_SQL} AS vendedor
         FROM planes_tarifarios p LEFT JOIN usuarios u ON u.id = p.empleado_id
+        LEFT JOIN planes_palomitas k ON k.plan_id = p.id
         WHERE p.id = :p {"FOR UPDATE OF p" if bloquear else ""}
     """), {"p": plan_id}).first()
     if not p or p.vendedor is None or p.vendedor != clave_de(usuario):
         raise HTTPException(status_code=404, detail="Ese plan no aparece entre tus ventas")
     if p.listo:
-        raise HTTPException(status_code=400, detail="Este plan ya fue revisado; ya no se puede cambiar")
+        raise HTTPException(status_code=400, detail="Estos documentos ya fueron revisados; ya no se pueden cambiar")
     return usuario.id

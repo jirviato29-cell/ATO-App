@@ -9,7 +9,7 @@ from app import models, schemas
 from app.database import get_db
 from app.routers.usuarios import get_current_user
 from app.routers.kardex import registrar_kardex
-from app.routers.planes_documentacion import cambiar_revision
+from app.routers.planes_documentacion import regresar_plan
 from app.utilidades import mismo_folio
 
 router = APIRouter()
@@ -432,12 +432,13 @@ def marcar_contrato_listo(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user),
 ):
-    # LISTO = documentación revisada por administración. Para ponerlo se exigen los 4 documentos;
-    # quitarlo regresa el plan a DOCUMENTACIÓN.
+    # LISTO se pone solo con las 3 palomitas de DOCUMENTACIÓN; aquí solo se puede quitar.
     if current_user.rol != models.RolEnum.admin:
         raise HTTPException(status_code=403, detail="Solo administración puede marcar el plan como listo")
-    cambiar_revision(db, plan_id, contrato_listo)
-    return {"id": plan_id, "contrato_listo": contrato_listo}
+    if contrato_listo:
+        raise HTTPException(status_code=400, detail="El plan queda LISTO al poner las 3 palomitas en DOCUMENTACIÓN")
+    regresar_plan(db, plan_id)
+    return {"id": plan_id, "contrato_listo": False}
 
 
 @router.put("/{plan_id}", response_model=schemas.PlanTarifarioResponse)
