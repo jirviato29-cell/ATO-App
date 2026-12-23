@@ -29,6 +29,7 @@ class RecargaNueva(BaseModel):
     # Una de las dos: el módulo o la persona
     modulo_id: Optional[int] = None
     persona_id: Optional[int] = None
+    telefono: Optional[str] = Field(None, pattern=r"^[0-9]{10}$")
 
 
 class PersonaNueva(BaseModel):
@@ -60,6 +61,20 @@ def _recarga(db: Session, recarga_id: int) -> models.RecargaControl:
     return r
 
 
+def _recordar_telefono(db: Session, body: RecargaNueva) -> None:
+    """Deja el número guardado para que la próxima vez salga solo."""
+    T = models.RecargaTelefono
+    guardado = db.query(T).filter(
+        T.compania == body.compania, T.modulo_id == body.modulo_id if body.modulo_id is not None
+        else T.persona_id == body.persona_id,
+    ).first()
+    if guardado:
+        guardado.telefono = body.telefono
+    else:
+        db.add(T(compania=body.compania, modulo_id=body.modulo_id, persona_id=body.persona_id,
+                 telefono=body.telefono))
+
+
 @router.get("/control")
 def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_control)):
     modulos = db.query(models.Modulo).order_by(models.Modulo.nombre).all()
@@ -85,6 +100,7 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
             "persona": nombres_persona.get(r.persona_id),
             "deuda": float(r.deuda),
             "recarga": float(r.recarga),
+            "telefono": r.telefono,
             "pagada_fecha": r.pagada_fecha.isoformat() if r.pagada_fecha else None,
         }
 
@@ -98,6 +114,11 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
             {"id": p.id, "nombre": p.nombre, "modulo": nombres.get(p.modulo_id, ""),
              "porcentaje": float(p.porcentaje)}
             for p in personas
+        ],
+        "telefonos": [
+            {"compania": t.compania, "modulo_id": t.modulo_id, "persona_id": t.persona_id,
+             "telefono": t.telefono}
+            for t in db.query(models.RecargaTelefono).all()
         ],
         "deben": [fila(r) for r in deben],
         "pagadas": [fila(r) for r in pagadas],
@@ -124,9 +145,11 @@ def registrar(body: RecargaNueva, db: Session = Depends(get_db),
         raise HTTPException(status_code=404, detail="Módulo no encontrado")
     nueva = models.RecargaControl(
         fecha=body.fecha, compania=body.compania, modulo_id=modulo_id, persona_id=body.persona_id,
-        deuda=body.monto, recarga=recarga, registrada_por_id=usuario.id,
+        deuda=body.monto, recarga=recarga, telefono=body.telefono, registrada_por_id=usuario.id,
     )
     db.add(nueva)
+    if body.telefono:
+        _recordar_telefono(db, body)
     db.commit()
     return {"ok": True, "id": nueva.id}
 

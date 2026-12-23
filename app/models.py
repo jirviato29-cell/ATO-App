@@ -1087,6 +1087,17 @@ class RecargaPersona(BaseManual):
     porcentaje = Column(Numeric(5, 2), nullable=False, default=5)
 
 
+class RecargaTelefono(BaseManual):
+    # Número al que se le recarga a cada módulo o persona (migrations/009_recargas_telefono.sql).
+    __tablename__ = "recargas_telefonos"
+
+    id = Column(Integer, primary_key=True)
+    compania = Column(Text, nullable=False)
+    modulo_id = Column(Integer)
+    persona_id = Column(Integer)
+    telefono = Column(Text, nullable=False)
+
+
 class RecargaControl(BaseManual):
     # Cada recarga mandada a un módulo o persona; sin pagada_fecha es deuda.
     __tablename__ = "recargas_control"
@@ -1098,6 +1109,7 @@ class RecargaControl(BaseManual):
     persona_id = Column(Integer)  # NULL = la debe el módulo
     deuda = Column(Numeric(12, 2), nullable=False)
     recarga = Column(Numeric(12, 2), nullable=False)
+    telefono = Column(Text)  # número al que se mandó
     pagada_fecha = Column(Date)
     pagada_por_id = Column(Integer)
     cancelada = Column(Boolean, nullable=False, default=False)
