@@ -32,6 +32,14 @@ class RecargaNueva(BaseModel):
     telefono: Optional[str] = Field(None, pattern=r"^[0-9]{10}$")
 
 
+class TelefonoCambio(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    compania: Literal["telcel", "yovoy"]
+    modulo_id: Optional[int] = None
+    persona_id: Optional[int] = None
+    telefono: str = Field(..., pattern=r"^[0-9]{10}$")
+
+
 class PersonaNueva(BaseModel):
     model_config = ConfigDict(extra="forbid")
     nombre: str = Field(..., min_length=2, max_length=80)
@@ -61,18 +69,13 @@ def _recarga(db: Session, recarga_id: int) -> models.RecargaControl:
     return r
 
 
-def _recordar_telefono(db: Session, body: RecargaNueva) -> None:
-    """Deja el número guardado para que la próxima vez salga solo."""
+def _telefono_guardado(db: Session, compania: str, modulo_id: Optional[int],
+                       persona_id: Optional[int]) -> Optional[models.RecargaTelefono]:
     T = models.RecargaTelefono
-    guardado = db.query(T).filter(
-        T.compania == body.compania, T.modulo_id == body.modulo_id if body.modulo_id is not None
-        else T.persona_id == body.persona_id,
+    return db.query(T).filter(
+        T.compania == compania,
+        T.modulo_id == modulo_id if modulo_id is not None else T.persona_id == persona_id,
     ).first()
-    if guardado:
-        guardado.telefono = body.telefono
-    else:
-        db.add(T(compania=body.compania, modulo_id=body.modulo_id, persona_id=body.persona_id,
-                 telefono=body.telefono))
 
 
 @router.get("/control")
@@ -143,15 +146,32 @@ def registrar(body: RecargaNueva, db: Session = Depends(get_db),
             Decimal("0.01"), rounding=ROUND_HALF_UP)
     elif not db.get(models.Modulo, modulo_id):
         raise HTTPException(status_code=404, detail="Módulo no encontrado")
+    # El número es fijo: si ya hay uno guardado se usa ese, aunque llegue otro. Solo cambia en PUT /telefono
+    guardado = _telefono_guardado(db, body.compania, body.modulo_id, body.persona_id)
+    telefono = guardado.telefono if guardado else body.telefono
     nueva = models.RecargaControl(
         fecha=body.fecha, compania=body.compania, modulo_id=modulo_id, persona_id=body.persona_id,
-        deuda=body.monto, recarga=recarga, telefono=body.telefono, registrada_por_id=usuario.id,
+        deuda=body.monto, recarga=recarga, telefono=telefono, registrada_por_id=usuario.id,
     )
     db.add(nueva)
-    if body.telefono:
-        _recordar_telefono(db, body)
+    if telefono and not guardado:
+        db.add(models.RecargaTelefono(compania=body.compania, modulo_id=body.modulo_id,
+                                      persona_id=body.persona_id, telefono=telefono))
     db.commit()
     return {"ok": True, "id": nueva.id}
+
+
+@router.put("/telefono")
+def cambiar_telefono(body: TelefonoCambio, db: Session = Depends(get_db),
+                     _: models.Usuario = Depends(solo_control)):
+    if (body.modulo_id is None) == (body.persona_id is None):
+        raise HTTPException(status_code=422, detail="Elige un módulo o una persona")
+    guardado = _telefono_guardado(db, body.compania, body.modulo_id, body.persona_id)
+    if not guardado:
+        raise HTTPException(status_code=404, detail="Todavía no tiene número guardado")
+    guardado.telefono = body.telefono
+    db.commit()
+    return {"ok": True}
 
 
 @router.post("/personas")
