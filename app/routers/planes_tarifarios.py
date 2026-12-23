@@ -432,9 +432,17 @@ def marcar_contrato_listo(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user),
 ):
-    # LISTO se pone solo con las 3 palomitas de DOCUMENTACIÓN; aquí solo se puede quitar.
+    # Planes con DOCUMENTACIÓN: LISTO se pone solo con las 3 palomitas; aquí solo se puede quitar.
+    # Planes anteriores: el botón Pendiente/Listo de siempre.
     if current_user.rol != models.RolEnum.admin:
         raise HTTPException(status_code=403, detail="Solo administración puede marcar el plan como listo")
+    plan = db.query(models.PlanTarifario).filter(models.PlanTarifario.id == plan_id).first()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan no encontrado")
+    if not plan.requiere_documentacion:
+        plan.contrato_listo = contrato_listo
+        db.commit()
+        return {"id": plan_id, "contrato_listo": contrato_listo}
     if contrato_listo:
         raise HTTPException(status_code=400, detail="El plan queda LISTO al poner las 3 palomitas en DOCUMENTACIÓN")
     regresar_plan(db, plan_id)

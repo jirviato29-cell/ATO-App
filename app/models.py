@@ -787,6 +787,11 @@ class ConteoFisicoImei(Base):
     fecha             = Column(DateTime, nullable=True)
 
 
+# DOCUMENTACIÓN aplica a los planes registrados desde el 23 dic 2026, 00:00 de México.
+# planes_tarifarios.fecha se guarda en UTC, por eso son las 06:00.
+DOCUMENTACION_DESDE = datetime(2026, 12, 23, 6, 0)
+
+
 class PlanTarifario(Base):
     __tablename__ = "planes_tarifarios"
 
@@ -811,6 +816,10 @@ class PlanTarifario(Base):
     fecha_pago           = Column(DateTime, nullable=True)
     contrato_listo       = Column(Boolean, default=False)
     venta_pi_id          = Column(Integer, nullable=True)
+
+    @property
+    def requiere_documentacion(self) -> bool:
+        return self.fecha is not None and self.fecha >= DOCUMENTACION_DESDE
 
 
 # ── Módulo de Gastos ──────────────────────────────────────────────────────────

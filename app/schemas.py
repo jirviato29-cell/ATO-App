@@ -1705,6 +1705,7 @@ class PlanTarifarioResponse(BaseModel):
     pagado: Optional[bool] = None
     fecha_pago: Optional[datetime] = None
     contrato_listo: Optional[bool] = None
+    requiere_documentacion: bool = False
     venta_pi_id: Optional[int] = None
 
     class Config:

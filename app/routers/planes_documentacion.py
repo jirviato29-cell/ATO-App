@@ -8,6 +8,8 @@ Tablas: planes_documentos y planes_palomitas (migrations/007_planes_documentos.s
 - Administración puede regresar un documento con su motivo, y pone 3 palomitas:
   documentos revisados, entregado en físico, y CAD sellado y recibido.
 - Con las 3: planes_tarifarios.contrato_listo = true. Hasta entonces el plan NO sale en PLANES.
+- Solo aplica a planes registrados desde models.DOCUMENTACION_DESDE; los anteriores siguen con su
+  botón Pendiente/Listo en PLANES.
 """
 import logging
 import os
@@ -82,10 +84,11 @@ def faltantes(db: Session, plan_id: int) -> List[str]:
 def _bloquear_plan(db: Session, plan_id: int):
     """Bloquea el plan para que no se crucen palomitas, subidas y aprobaciones."""
     fila = db.execute(text(
-        "SELECT id, COALESCE(contrato_listo, false) AS listo FROM planes_tarifarios WHERE id = :p FOR UPDATE"),
-        {"p": plan_id}).first()
+        "SELECT id, COALESCE(contrato_listo, false) AS listo FROM planes_tarifarios "
+        "WHERE id = :p AND fecha >= :desde FOR UPDATE"),
+        {"p": plan_id, "desde": models.DOCUMENTACION_DESDE}).first()
     if not fila:
-        raise HTTPException(status_code=404, detail="Plan no encontrado")
+        raise HTTPException(status_code=404, detail="Ese plan no existe o es anterior a DOCUMENTACIÓN")
     return fila
 
 
@@ -159,8 +162,8 @@ def resumen(db: Session = Depends(get_db), usuario: models.Usuario = Depends(sol
                 WHERE d.plan_id = p.id AND d.motivo_rechazo IS NULL) AS buenos
         FROM planes_tarifarios p LEFT JOIN usuarios u ON u.id = p.empleado_id
         LEFT JOIN planes_palomitas k ON k.plan_id = p.id
-        WHERE :admin OR {_CLAVE_SQL} = :clave
-    """), {"admin": admin, "clave": clave_de(usuario)}).all()
+        WHERE (:admin OR {_CLAVE_SQL} = :clave) AND p.fecha >= :desde
+    """), {"admin": admin, "clave": clave_de(usuario), "desde": models.DOCUMENTACION_DESDE}).all()
     pendientes = [f for f in filas if not f.listo and not f.revisado]
     completos = sum(1 for f in pendientes if f.buenos >= len(DOCUMENTOS))
     return {
@@ -183,9 +186,10 @@ def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo
         LEFT JOIN usuarios u ON u.id = p.empleado_id
         LEFT JOIN modulos m ON m.id = p.modulo_id
         LEFT JOIN planes_palomitas k ON k.plan_id = p.id
-        WHERE (:admin OR {_CLAVE_SQL} = :clave)
+        WHERE (:admin OR {_CLAVE_SQL} = :clave) AND p.fecha >= :desde
     """
-    params = {"admin": admin, "clave": clave_de(usuario), "lim": LISTOS_VISIBLES}
+    params = {"admin": admin, "clave": clave_de(usuario), "lim": LISTOS_VISIBLES,
+              "desde": models.DOCUMENTACION_DESDE}
     planes = list(db.execute(text(
         base + " AND COALESCE(p.contrato_listo, false) = false ORDER BY p.id DESC"), params).mappings())
     if not admin:
@@ -314,8 +318,8 @@ def _validar_dueno(db: Session, plan_id: int, usuario: models.Usuario, bloquear:
         SELECT COALESCE(p.contrato_listo, false) OR k.documentos_at IS NOT NULL AS listo, {_CLAVE_SQL} AS vendedor
         FROM planes_tarifarios p LEFT JOIN usuarios u ON u.id = p.empleado_id
         LEFT JOIN planes_palomitas k ON k.plan_id = p.id
-        WHERE p.id = :p {"FOR UPDATE OF p" if bloquear else ""}
-    """), {"p": plan_id}).first()
+        WHERE p.id = :p AND p.fecha >= :desde {"FOR UPDATE OF p" if bloquear else ""}
+    """), {"p": plan_id, "desde": models.DOCUMENTACION_DESDE}).first()
     if not p or p.vendedor is None or p.vendedor != clave_de(usuario):
         raise HTTPException(status_code=404, detail="Ese plan no aparece entre tus ventas")
     if p.listo:
