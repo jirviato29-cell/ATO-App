@@ -1,0 +1,180 @@
+"""CONTROL DE RECARGAS (Telcel y YOVOY). Prefijo: /recargas. Solo admin y dirección.
+
+Cada recarga que se manda a un módulo o a una persona de mayoreo queda como deuda hasta que se
+marca pagada. No toca cortes_dia. Tablas: migrations/008_recargas_control.sql
+"""
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal, Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.orm import Session
+
+from app import models
+from app.config import get_current_user
+from app.database import get_db
+
+router = APIRouter()
+
+MODULOS_FUERA = {"V2", "CADENAS C.", "MI2", "PRUEBA"}
+
+
+class RecargaNueva(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    compania: Literal["telcel", "yovoy"]
+    fecha: date
+    monto: Decimal = Field(..., gt=0, le=100000, decimal_places=2)  # lo que va a pagar
+    # Una de las dos: el módulo o la persona
+    modulo_id: Optional[int] = None
+    persona_id: Optional[int] = None
+
+
+class PersonaNueva(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    nombre: str = Field(..., min_length=2, max_length=80)
+    modulo_id: int
+    porcentaje: Decimal = Field(Decimal("5"), ge=0, le=20, decimal_places=2)
+
+
+def solo_control(usuario: models.Usuario = Depends(get_current_user)) -> models.Usuario:
+    if not usuario.is_admin and usuario.rol not in (models.RolEnum.admin, models.RolEnum.direccion):
+        raise HTTPException(status_code=403, detail="Solo administración y dirección ven las recargas")
+    return usuario
+
+
+def _hoy() -> date:
+    return datetime.now(ZoneInfo("America/Mexico_City")).date()
+
+
+def _recarga(db: Session, recarga_id: int) -> models.RecargaControl:
+    r = (
+        db.query(models.RecargaControl)
+        .filter(models.RecargaControl.id == recarga_id, models.RecargaControl.cancelada.is_(False))
+        .with_for_update()
+        .first()
+    )
+    if not r:
+        raise HTTPException(status_code=404, detail="Recarga no encontrada")
+    return r
+
+
+@router.get("/control")
+def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_control)):
+    modulos = db.query(models.Modulo).order_by(models.Modulo.nombre).all()
+    nombres = {m.id: m.nombre for m in modulos}
+    personas = db.query(models.RecargaPersona).order_by(models.RecargaPersona.nombre).all()
+    nombres_persona = {p.id: p.nombre for p in personas}
+    R = models.RecargaControl
+    base = db.query(R).filter(R.cancelada.is_(False))
+    deben = base.filter(R.pagada_fecha.is_(None)).order_by(R.fecha, R.id).all()
+    pagadas = (
+        base.filter(R.pagada_fecha.isnot(None))
+        .order_by(R.pagada_fecha.desc(), R.id.desc()).limit(50).all()
+    )
+
+    def fila(r):
+        return {
+            "id": r.id,
+            "fecha": r.fecha.isoformat(),
+            "compania": r.compania,
+            "modulo_id": r.modulo_id,
+            "modulo": nombres.get(r.modulo_id, ""),
+            "persona_id": r.persona_id,
+            "persona": nombres_persona.get(r.persona_id),
+            "deuda": float(r.deuda),
+            "recarga": float(r.recarga),
+            "pagada_fecha": r.pagada_fecha.isoformat() if r.pagada_fecha else None,
+        }
+
+    return {
+        "hoy": _hoy().isoformat(),
+        "modulos": [
+            {"id": m.id, "nombre": m.nombre} for m in modulos
+            if m.activo is not False and m.nombre.strip().upper() not in MODULOS_FUERA
+        ],
+        "personas": [
+            {"id": p.id, "nombre": p.nombre, "modulo": nombres.get(p.modulo_id, ""),
+             "porcentaje": float(p.porcentaje)}
+            for p in personas
+        ],
+        "deben": [fila(r) for r in deben],
+        "pagadas": [fila(r) for r in pagadas],
+    }
+
+
+@router.post("/registrar")
+def registrar(body: RecargaNueva, db: Session = Depends(get_db),
+              usuario: models.Usuario = Depends(solo_control)):
+    if (body.modulo_id is None) == (body.persona_id is None):
+        raise HTTPException(status_code=422, detail="Elige un módulo o una persona")
+    if body.fecha > _hoy():
+        raise HTTPException(status_code=422, detail="La fecha no puede ser futura")
+    recarga = body.monto
+    modulo_id = body.modulo_id
+    if body.persona_id is not None:
+        persona = db.get(models.RecargaPersona, body.persona_id)
+        if not persona:
+            raise HTTPException(status_code=404, detail="Persona no encontrada")
+        modulo_id = persona.modulo_id
+        recarga = (body.monto * (1 + Decimal(persona.porcentaje) / 100)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP)
+    elif not db.get(models.Modulo, modulo_id):
+        raise HTTPException(status_code=404, detail="Módulo no encontrado")
+    nueva = models.RecargaControl(
+        fecha=body.fecha, compania=body.compania, modulo_id=modulo_id, persona_id=body.persona_id,
+        deuda=body.monto, recarga=recarga, registrada_por_id=usuario.id,
+    )
+    db.add(nueva)
+    db.commit()
+    return {"ok": True, "id": nueva.id}
+
+
+@router.post("/personas")
+def agregar_persona(body: PersonaNueva, db: Session = Depends(get_db),
+                    _: models.Usuario = Depends(solo_control)):
+    nombre = " ".join(body.nombre.upper().split())
+    if len(nombre) < 2:
+        raise HTTPException(status_code=422, detail="Escribe el nombre")
+    if not db.get(models.Modulo, body.modulo_id):
+        raise HTTPException(status_code=404, detail="Módulo no encontrado")
+    if db.query(models.RecargaPersona).filter(models.RecargaPersona.nombre == nombre).first():
+        raise HTTPException(status_code=409, detail="Esa persona ya está en la lista")
+    persona = models.RecargaPersona(nombre=nombre, modulo_id=body.modulo_id, porcentaje=body.porcentaje)
+    db.add(persona)
+    db.commit()
+    return {"ok": True, "id": persona.id}
+
+
+@router.put("/{recarga_id}/pagada")
+def marcar_pagada(recarga_id: int, db: Session = Depends(get_db),
+                  usuario: models.Usuario = Depends(solo_control)):
+    r = _recarga(db, recarga_id)
+    if r.pagada_fecha is None:
+        r.pagada_fecha = _hoy()
+        r.pagada_por_id = usuario.id
+        db.commit()
+    return {"ok": True}
+
+
+@router.put("/{recarga_id}/no-pagada")
+def regresar_a_deuda(recarga_id: int, db: Session = Depends(get_db),
+                     _: models.Usuario = Depends(solo_control)):
+    r = _recarga(db, recarga_id)
+    r.pagada_fecha = None
+    r.pagada_por_id = None
+    db.commit()
+    return {"ok": True}
+
+
+@router.put("/{recarga_id}/cancelar")
+def cancelar(recarga_id: int, db: Session = Depends(get_db),
+             usuario: models.Usuario = Depends(solo_control)):
+    r = _recarga(db, recarga_id)
+    if r.pagada_fecha is not None:
+        raise HTTPException(status_code=409, detail="Ya está pagada; primero regrésala a deuda")
+    r.cancelada = True
+    r.cancelada_por_id = usuario.id
+    db.commit()
+    return {"ok": True}

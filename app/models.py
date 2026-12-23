@@ -1075,3 +1075,32 @@ class VacacionCubre(BaseManual):
     confirmado_por = Column(Integer)  # usuarios.id de quien respondió (quien cubre o un admin)
     confirmado_at = Column(DateTime(timezone=True))
     creado_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class RecargaPersona(BaseManual):
+    # Personas de mayoreo que compran recargas (migrations/008_recargas_control.sql).
+    __tablename__ = "recargas_personas"
+
+    id = Column(Integer, primary_key=True)
+    nombre = Column(Text, nullable=False, unique=True)
+    modulo_id = Column(Integer, nullable=False)  # sin FK aquí: modulos vive en otra Base
+    porcentaje = Column(Numeric(5, 2), nullable=False, default=5)
+
+
+class RecargaControl(BaseManual):
+    # Cada recarga mandada a un módulo o persona; sin pagada_fecha es deuda.
+    __tablename__ = "recargas_control"
+
+    id = Column(Integer, primary_key=True)
+    fecha = Column(Date, nullable=False)
+    compania = Column(Text, nullable=False)  # telcel / yovoy
+    modulo_id = Column(Integer, nullable=False)
+    persona_id = Column(Integer)  # NULL = la debe el módulo
+    deuda = Column(Numeric(12, 2), nullable=False)
+    recarga = Column(Numeric(12, 2), nullable=False)
+    pagada_fecha = Column(Date)
+    pagada_por_id = Column(Integer)
+    cancelada = Column(Boolean, nullable=False, default=False)
+    cancelada_por_id = Column(Integer)
+    registrada_por_id = Column(Integer)
+    creado_at = Column(DateTime(timezone=True), server_default=func.now())
