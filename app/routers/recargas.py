@@ -26,10 +26,20 @@ class RecargaNueva(BaseModel):
     compania: Literal["telcel", "yovoy"]
     fecha: date
     monto: Decimal = Field(..., gt=0, le=100000, decimal_places=2)  # lo que va a pagar
+    # interna: baja el saldo pero nadie la debe (chips, teléfono del módulo, bodega)
+    interna: bool = False
+    concepto: Optional[str] = Field(None, max_length=80)
     # Una de las dos: el módulo o la persona
     modulo_id: Optional[int] = None
     persona_id: Optional[int] = None
     telefono: Optional[str] = Field(None, pattern=r"^[0-9]{10}$")
+
+
+class SaldoNuevo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    compania: Literal["telcel", "yovoy"]
+    fecha: date
+    monto: Decimal = Field(..., gt=0, le=10000000, decimal_places=2)
 
 
 class TelefonoCambio(BaseModel):
@@ -78,6 +88,83 @@ def _telefono_guardado(db: Session, compania: str, modulo_id: Optional[int],
     ).first()
 
 
+def _movimientos(db: Session, compania: str) -> list:
+    """(movimiento, saldo que queda) del más viejo al más nuevo. Antes del saldo inicial no hay saldo."""
+    R, S = models.RecargaControl, models.RecargaSaldo
+    movs = (
+        db.query(S).filter(S.compania == compania, S.cancelada.is_(False)).all()
+        + db.query(R).filter(R.compania == compania, R.cancelada.is_(False)).all()
+    )
+    # Mismo día: primero lo del Excel en su orden y luego lo capturado en el sistema
+    movs.sort(key=lambda m: (m.fecha, m.orden is None, m.orden or 0, m.creado_at))
+    saldo, resultado = None, []
+    for m in movs:
+        if isinstance(m, S):
+            saldo = m.monto if m.inicial else (saldo + m.monto if saldo is not None else None)
+        elif saldo is not None:
+            saldo -= m.recarga
+        resultado.append((m, saldo))
+    return resultado
+
+
+def _saldo_actual(db: Session, compania: str) -> Optional[float]:
+    movs = _movimientos(db, compania)
+    return float(movs[-1][1]) if movs and movs[-1][1] is not None else None
+
+
+@router.get("/historial")
+def historial(compania: Literal["telcel", "yovoy"], db: Session = Depends(get_db),
+              _: models.Usuario = Depends(solo_control)):
+    modulos = {m.id: m.nombre for m in db.query(models.Modulo).all()}
+    personas = {p.id: p.nombre for p in db.query(models.RecargaPersona).all()}
+    filas = []
+    for m, saldo in reversed(_movimientos(db, compania)):
+        fila = {"id": m.id, "fecha": m.fecha.isoformat(), "saldo": float(saldo) if saldo is not None else None}
+        if isinstance(m, models.RecargaSaldo):
+            fila.update(tipo="inicial" if m.inicial else "saldo", monto=float(m.monto))
+        else:
+            fila.update(
+                tipo="recarga" if m.deuda > 0 else "interna", monto=float(m.recarga),
+                modulo_id=m.modulo_id, modulo=modulos.get(m.modulo_id, ""), persona_id=m.persona_id,
+                persona=personas.get(m.persona_id), concepto=m.concepto, telefono=m.telefono,
+                pagada_fecha=m.pagada_fecha.isoformat() if m.pagada_fecha else None,
+            )
+        filas.append(fila)
+    return filas
+
+
+@router.post("/saldo")
+def agregar_saldo(body: SaldoNuevo, db: Session = Depends(get_db),
+                  usuario: models.Usuario = Depends(solo_control)):
+    """El primero de cada compañía es el saldo inicial; los demás se suman."""
+    if body.fecha > _hoy():
+        raise HTTPException(status_code=422, detail="La fecha no puede ser futura")
+    S = models.RecargaSaldo
+    inicial = db.query(S).filter(S.compania == body.compania, S.inicial, S.cancelada.is_(False)).first()
+    if inicial and body.fecha < inicial.fecha:
+        raise HTTPException(status_code=422, detail="La fecha es anterior al saldo inicial")
+    db.add(S(compania=body.compania, fecha=body.fecha, monto=body.monto, inicial=inicial is None,
+             registrada_por_id=usuario.id))
+    db.commit()
+    return {"ok": True, "saldo": _saldo_actual(db, body.compania)}
+
+
+@router.put("/saldo/{saldo_id}/cancelar")
+def cancelar_saldo(saldo_id: int, db: Session = Depends(get_db),
+                   usuario: models.Usuario = Depends(solo_control)):
+    S = models.RecargaSaldo
+    s = db.query(S).filter(S.id == saldo_id, S.cancelada.is_(False)).with_for_update().first()
+    if not s:
+        raise HTTPException(status_code=404, detail="Movimiento no encontrado")
+    if s.inicial and db.query(S).filter(S.compania == s.compania, S.id != s.id,
+                                        S.cancelada.is_(False)).first():
+        raise HTTPException(status_code=409, detail="El saldo inicial no se puede quitar: ya hay más saldo sumado")
+    s.cancelada = True
+    s.cancelada_por_id = usuario.id
+    db.commit()
+    return {"ok": True}
+
+
 @router.get("/control")
 def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_control)):
     modulos = db.query(models.Modulo).order_by(models.Modulo.nombre).all()
@@ -85,7 +172,7 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
     personas = db.query(models.RecargaPersona).order_by(models.RecargaPersona.nombre).all()
     nombres_persona = {p.id: p.nombre for p in personas}
     R = models.RecargaControl
-    base = db.query(R).filter(R.cancelada.is_(False))
+    base = db.query(R).filter(R.cancelada.is_(False), R.deuda > 0)
     deben = base.filter(R.pagada_fecha.is_(None)).order_by(R.fecha, R.id).all()
     pagadas = (
         base.filter(R.pagada_fecha.isnot(None))
@@ -104,11 +191,13 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
             "deuda": float(r.deuda),
             "recarga": float(r.recarga),
             "telefono": r.telefono,
+            "concepto": r.concepto,
             "pagada_fecha": r.pagada_fecha.isoformat() if r.pagada_fecha else None,
         }
 
     return {
         "hoy": _hoy().isoformat(),
+        "saldos": {c: _saldo_actual(db, c) for c in ("telcel", "yovoy")},
         "modulos": [
             {"id": m.id, "nombre": m.nombre} for m in modulos
             if m.activo is not False and m.nombre.strip().upper() not in MODULOS_FUERA
@@ -135,6 +224,9 @@ def registrar(body: RecargaNueva, db: Session = Depends(get_db),
         raise HTTPException(status_code=422, detail="Elige un módulo o una persona")
     if body.fecha > _hoy():
         raise HTTPException(status_code=422, detail="La fecha no puede ser futura")
+    concepto = " ".join((body.concepto or "").split()) or None
+    if body.interna and (body.modulo_id is None or not concepto):
+        raise HTTPException(status_code=422, detail="Pon el módulo y para qué es la recarga")
     recarga = body.monto
     modulo_id = body.modulo_id
     if body.persona_id is not None:
@@ -151,10 +243,11 @@ def registrar(body: RecargaNueva, db: Session = Depends(get_db),
     telefono = guardado.telefono if guardado else body.telefono
     nueva = models.RecargaControl(
         fecha=body.fecha, compania=body.compania, modulo_id=modulo_id, persona_id=body.persona_id,
-        deuda=body.monto, recarga=recarga, telefono=telefono, registrada_por_id=usuario.id,
+        deuda=0 if body.interna else body.monto, recarga=recarga, telefono=telefono,
+        concepto=concepto if body.interna else None, registrada_por_id=usuario.id,
     )
     db.add(nueva)
-    if telefono and not guardado:
+    if telefono and not guardado and not body.interna:
         db.add(models.RecargaTelefono(compania=body.compania, modulo_id=body.modulo_id,
                                       persona_id=body.persona_id, telefono=telefono))
     db.commit()

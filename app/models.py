@@ -1098,6 +1098,22 @@ class RecargaTelefono(BaseManual):
     telefono = Column(Text, nullable=False)
 
 
+class RecargaSaldo(BaseManual):
+    # Saldo que entra al teléfono principal (migrations/010_recargas_historial.sql).
+    __tablename__ = "recargas_saldo"
+
+    id = Column(Integer, primary_key=True)
+    compania = Column(Text, nullable=False)
+    fecha = Column(Date, nullable=False)
+    monto = Column(Numeric(12, 2), nullable=False)
+    inicial = Column(Boolean, nullable=False, default=False)
+    orden = Column(Numeric)
+    cancelada = Column(Boolean, nullable=False, default=False)
+    cancelada_por_id = Column(Integer)
+    registrada_por_id = Column(Integer)
+    creado_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class RecargaControl(BaseManual):
     # Cada recarga mandada a un módulo o persona; sin pagada_fecha es deuda.
     __tablename__ = "recargas_control"
@@ -1110,6 +1126,8 @@ class RecargaControl(BaseManual):
     deuda = Column(Numeric(12, 2), nullable=False)
     recarga = Column(Numeric(12, 2), nullable=False)
     telefono = Column(Text)  # número al que se mandó
+    concepto = Column(Text)  # para qué fue, en las internas (deuda 0)
+    orden = Column(Numeric)  # renglón del Excel; NULL = capturada en el sistema
     pagada_fecha = Column(Date)
     pagada_por_id = Column(Integer)
     cancelada = Column(Boolean, nullable=False, default=False)
