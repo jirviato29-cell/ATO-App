@@ -1,8 +1,9 @@
 """CONTROL DE RECARGAS (Telcel y YOVOY). Prefijo: /recargas. Solo admin y dirección.
 
 Cada recarga que se manda a un módulo o a una persona de mayoreo queda como deuda hasta que se
-marca pagada. No toca cortes_dia. Tablas: migrations/008_recargas_control.sql
+marca pagada o el módulo la paga en su corte (app/recargas_cortes.py). No toca cortes_dia. Tablas: migrations/008_recargas_control.sql
 """
+import logging
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal, Optional
@@ -15,8 +16,10 @@ from sqlalchemy.orm import Session
 from app import models
 from app.config import get_current_user
 from app.database import get_db
+from app.recargas_cortes import abonado, descontar_cortes
 
 router = APIRouter()
+log = logging.getLogger("uvicorn.error")
 
 MODULOS_FUERA = {"V2", "CADENAS C.", "MI2", "PRUEBA"}
 
@@ -167,6 +170,12 @@ def cancelar_saldo(saldo_id: int, db: Session = Depends(get_db),
 
 @router.get("/control")
 def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_control)):
+    try:
+        descontar_cortes(db, _hoy())
+    except Exception:
+        # Si falla, la pantalla abre igual con lo último que se tenía
+        db.rollback()
+        log.exception("Recargas: no se pudieron descontar los cortes")
     modulos = db.query(models.Modulo).order_by(models.Modulo.nombre).all()
     nombres = {m.id: m.nombre for m in modulos}
     personas = db.query(models.RecargaPersona).order_by(models.RecargaPersona.nombre).all()
@@ -179,7 +188,10 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
         .order_by(R.pagada_fecha.desc(), R.id.desc()).limit(50).all()
     )
 
+    abonos = abonado(db, [r.id for r in deben + pagadas])
+
     def fila(r):
+        abono = float(abonos.get(r.id) or 0)
         return {
             "id": r.id,
             "fecha": r.fecha.isoformat(),
@@ -189,6 +201,8 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
             "persona_id": r.persona_id,
             "persona": nombres_persona.get(r.persona_id),
             "deuda": float(r.deuda),
+            "abonado": abono,
+            "en_corte": abono > 0 and r.pagada_por_id is None,
             "recarga": float(r.recarga),
             "telefono": r.telefono,
             "concepto": r.concepto,
@@ -298,6 +312,8 @@ def marcar_pagada(recarga_id: int, db: Session = Depends(get_db),
 def regresar_a_deuda(recarga_id: int, db: Session = Depends(get_db),
                      _: models.Usuario = Depends(solo_control)):
     r = _recarga(db, recarga_id)
+    if r.pagada_por_id is None and abonado(db, [r.id]):
+        raise HTTPException(status_code=409, detail="La pagó el módulo en su corte; se corrige en el corte")
     r.pagada_fecha = None
     r.pagada_por_id = None
     db.commit()
@@ -310,6 +326,8 @@ def cancelar(recarga_id: int, db: Session = Depends(get_db),
     r = _recarga(db, recarga_id)
     if r.pagada_fecha is not None:
         raise HTTPException(status_code=409, detail="Ya está pagada; primero regrésala a deuda")
+    if abonado(db, [r.id]):
+        raise HTTPException(status_code=409, detail="Ya tiene un abono en un corte; no se puede quitar")
     r.cancelada = True
     r.cancelada_por_id = usuario.id
     db.commit()

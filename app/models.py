@@ -1134,3 +1134,15 @@ class RecargaControl(BaseManual):
     cancelada_por_id = Column(Integer)
     registrada_por_id = Column(Integer)
     creado_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class RecargaPago(BaseManual):
+    # Parte de un corte que se descontó de una recarga (migrations/011_recargas_pagos.sql).
+    __tablename__ = "recargas_pagos"
+
+    id = Column(Integer, primary_key=True)
+    recarga_id = Column(Integer, nullable=False)
+    corte_id = Column(Integer, nullable=False)
+    canal = Column(Text, nullable=False)  # telcel / yovoy / mayoreo
+    monto = Column(Numeric(12, 2), nullable=False)
+    creado_at = Column(DateTime(timezone=True), server_default=func.now())
