@@ -252,6 +252,10 @@ def personas_que_deben(db: Session, modulo_id: int, hoy: date) -> list:
 _MESES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
 
 
+def _dia(f: date) -> str:
+    return f"{f.day} {_MESES[f.month - 1]}"
+
+
 def sin_palomita():
     """Condición: ya viene completa en un corte, pero dirección no la ha revisado (y nadie la marcó a mano)."""
     ids = (select(P.recarga_id).outerjoin(C, C.id == P.corte_id).where(C.recarga_revisada.isnot(True)))
@@ -266,21 +270,33 @@ def deuda_del_modulo(db: Session, modulo_id: int) -> dict:
                                 or_(R.pagada_fecha.is_(None), sin_palomita())).order_by(R.fecha, R.id).all())
     previos = abonado(db, [r.id for r in deben])
     revisar = por_revisar(db, [r.id for r in deben])
+    # De qué corte viene el pago que falta revisar (si son varios, el último)
+    del_corte = dict(db.query(P.recarga_id, func.max(C.fecha)).join(C, C.id == P.corte_id)
+                     .filter(P.recarga_id.in_([r.id for r in deben] or [-1]), C.recarga_revisada.isnot(True))
+                     .group_by(P.recarga_id).all())
     grupos = {}
     for r in deben:   # vienen por fecha: el primero de cada grupo es el más viejo
-        g = grupos.setdefault((r.persona_id, r.compania), {"debe": CERO, "revisar": CERO, "n": 0, "desde": r.fecha})
-        g["debe"] += r.deuda - (previos.get(r.id) or CERO) + (revisar.get(r.id) or CERO)
-        g["revisar"] += revisar.get(r.id) or CERO
+        g = grupos.setdefault((r.persona_id, r.compania), {"debe": CERO, "revisar": CERO, "n": 0, "desde": r.fecha,
+                                                              "recargas": []})
+        pagado = revisar.get(r.id) or CERO
+        debe = r.deuda - (previos.get(r.id) or CERO) + pagado
+        g["debe"] += debe
+        g["revisar"] += pagado
         g["n"] += 1
+        corte = del_corte.get(r.id) if pagado else None
+        g["recargas"].append({"id": r.id, "fecha": _dia(r.fecha), "debe": float(debe), "por_revisar": float(pagado),
+                              "corte": _dia(corte) if corte else None})
     lineas = []
     for (persona_id, compania), g in sorted(grupos.items(), key=lambda x: (
             x[0][0] is not None, personas.get(x[0][0], ""), x[0][1])):
-        dia = f"{g['desde'].day} {_MESES[g['desde'].month - 1]}"
+        dia = _dia(g["desde"])
         cuantas = f"{g['n']} recargas desde el {dia}" if g["n"] > 1 else f"recarga del {dia}"
         lineas.append({
             "nombre": personas.get(persona_id, modulo.nombre) if persona_id else modulo.nombre,
             "debe": float(g["debe"]),
             "por_revisar": float(g["revisar"]),
+            "compania": "YOVOY" if compania == "yovoy" else "Telcel",
+            "recargas": g["recargas"],
             "detalle": f"{'YOVOY' if compania == 'yovoy' else 'Telcel'}, {cuantas}",
         })
     return {"modulo": modulo.nombre, "total": sum(x["debe"] for x in lineas), "lineas": lineas}
