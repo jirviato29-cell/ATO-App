@@ -10,18 +10,21 @@ Tablas: planes_documentos y planes_palomitas (migrations/007_planes_documentos.s
 - Con las 3: planes_tarifarios.contrato_listo = true. Hasta entonces el plan NO sale en PLANES.
 - Solo aplica a planes registrados desde models.DOCUMENTACION_DESDE; los anteriores siguen con su
   botón Pendiente/Listo en PLANES.
+- Al subir el contrato se leen sus datos (planes_documentos.datos) y con ellos administración saca
+  los formatos del CAD: recepción de expedientes (siempre) y recibo de equipo (solo con equipo).
 """
+import json
 import logging
 import os
 import uuid
-from typing import List, Literal
+from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import models
+from app import contrato_telcel, formatos_cad, models
 from app.avisos import clave_de, es_admin
 from app.config import get_current_user
 from app.database import get_db
@@ -42,6 +45,8 @@ DOCUMENTOS = {
     "contrato": "Contrato",
     "buro": "Hoja de buró",
 }
+LEER_POR_CARGA = 3        # contratos sin leer que se procesan al abrir la lista
+
 SON_PDF = {"contrato", "buro"}
 
 # Clave de la persona (misma regla que avisos.clave_de)
@@ -136,6 +141,26 @@ def _borrar(ruta: str) -> None:
         log.exception("[planes-doc] No se pudo borrar %s", ruta)
 
 
+def _datos_contrato(db: Session, doc, descargar: bool) -> Optional[dict]:
+    """Datos leídos del contrato. Si no están (o los leyó una versión anterior) baja el PDF y los guarda.
+    None = no se pudo bajar; se intentará en la siguiente carga."""
+    datos = doc["datos"]
+    if datos and datos.get("v") == contrato_telcel.VERSION:
+        return datos
+    if not descargar:
+        return None
+    try:
+        contenido = _bucket().download(doc["ruta"])
+    except Exception:
+        log.exception("[planes-doc] No se pudo bajar %s", doc["ruta"])
+        return None
+    datos = contrato_telcel.leer_contrato(contenido)
+    db.execute(text("UPDATE planes_documentos SET datos = CAST(:d AS jsonb) WHERE id = :i AND ruta = :r"),
+               {"d": json.dumps(datos), "i": doc["id"], "r": doc["ruta"]})
+    db.commit()
+    return datos
+
+
 def _firmar(rutas: List[str]) -> dict:
     """ruta -> URL firmada de 1 hora. Si Storage falla, el documento sale sin URL."""
     rutas = sorted(set(rutas))
@@ -211,6 +236,29 @@ def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo
             "subido_at": d["subido_at"].isoformat(),
         }
 
+    # Formatos del CAD: solo administración
+    formatos: dict = {}
+    if admin:
+        plan_de = {p["id"]: p for p in planes}
+        por_leer = LEER_POR_CARGA
+        for d in docs:
+            if d["tipo"] != "contrato" or d["motivo_rechazo"]:
+                continue
+            guardados = bool(d["datos"]) and d["datos"].get("v") == contrato_telcel.VERSION
+            datos = _datos_contrato(db, d, descargar=por_leer > 0)
+            if not guardados:
+                por_leer -= 1
+            if not datos:
+                continue
+            p = plan_de[d["plan_id"]]
+            formatos[p["id"]] = {"error": datos["error"]} if datos.get("error") else {
+                "error": None,
+                "nombre": datos["nombre"],
+                "observacion": contrato_telcel.observacion(datos, p["categoria"]),
+                "con_equipo": bool(datos["imei"]),
+                "avisos": contrato_telcel.avisos(datos, p),
+            }
+
     campos = ("id", "fecha", "empleado_id", "modulo_id", "tipo_plan", "estatus", "categoria", "clasificacion",
               "equipo", "imei", "plazo", "linea", "cuenta", "pago_inicial", "pagado", "fecha_pago",
               "contrato_listo", "venta_pi_id", "vendedor", "modulo")
@@ -221,10 +269,36 @@ def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo
             "precio_equipo": float(p["precio_equipo"]) if p["precio_equipo"] is not None else None,
             "monto_pago_inicial": float(p["monto_pago_inicial"] or 0),
             "documentos": por_plan.get(p["id"], {}),
+            "formatos": formatos.get(p["id"]),
             "palomitas": {c: p[f"{c}_at"].isoformat() if p[f"{c}_at"] else None
                           for c in ("documentos", "fisico", "cad")},
         } for p in planes],
     }
+
+
+@router.get("/{plan_id}/formato/{cual}")
+def formato(
+    plan_id: int, cual: Literal["recepcion", "recibo"],
+    db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo_admin),
+):
+    """PDF listo para imprimir, llenado con los datos del contrato."""
+    doc = db.execute(text("""
+        SELECT d.id, d.ruta, d.datos, p.categoria FROM planes_documentos d
+        JOIN planes_tarifarios p ON p.id = d.plan_id
+        WHERE d.plan_id = :p AND d.tipo = 'contrato'
+    """), {"p": plan_id}).mappings().first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Todavía no suben el contrato de este plan")
+    datos = _datos_contrato(db, doc, descargar=True)
+    if not datos:
+        raise HTTPException(status_code=502, detail="No se pudo abrir el contrato, intenta de nuevo")
+    if datos.get("error"):
+        raise HTTPException(status_code=400, detail=datos["error"])
+    if cual == "recibo" and not datos["imei"]:
+        raise HTTPException(status_code=400, detail="Este plan es sin equipo: no lleva recibo")
+    hacer = formatos_cad.recibo_equipo if cual == "recibo" else formatos_cad.recepcion_expedientes
+    pdf = hacer(datos, contrato_telcel.observacion(datos, doc["categoria"]))
+    return Response(content=pdf, media_type="application/pdf", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/{plan_id}/palomita")
@@ -282,6 +356,7 @@ def subir(
     nombre = os.path.basename((archivo.filename or "").replace("\\", "/")).strip()[:255] or f"{tipo}.{ext}"
     ruta = f"{plan_id}/{tipo}-{uuid.uuid4().hex}.{ext}"
     db.rollback()  # suelta la conexión mientras se sube
+    datos = contrato_telcel.leer_contrato(contenido) if tipo == "contrato" else None
     try:
         _bucket().upload(path=ruta, file=contenido, file_options={"content-type": mime, "upsert": "false"})
     except Exception:
@@ -295,13 +370,14 @@ def subir(
             "SELECT ruta FROM planes_documentos WHERE plan_id = :p AND tipo = :t"),
             {"p": plan_id, "t": tipo}).scalar()
         db.execute(text("""
-            INSERT INTO planes_documentos (plan_id, tipo, ruta, archivo_tipo, archivo_nombre, subido_por_id)
-            VALUES (:p, :t, :r, :m, :n, :u)
+            INSERT INTO planes_documentos (plan_id, tipo, ruta, archivo_tipo, archivo_nombre, subido_por_id, datos)
+            VALUES (:p, :t, :r, :m, :n, :u, CAST(:d AS jsonb))
             ON CONFLICT (plan_id, tipo) DO UPDATE SET
                 ruta = EXCLUDED.ruta, archivo_tipo = EXCLUDED.archivo_tipo,
                 archivo_nombre = EXCLUDED.archivo_nombre, subido_por_id = EXCLUDED.subido_por_id,
-                subido_at = NOW(), motivo_rechazo = NULL
-        """), {"p": plan_id, "t": tipo, "r": ruta, "m": mime, "n": nombre, "u": uid})
+                subido_at = NOW(), motivo_rechazo = NULL, datos = EXCLUDED.datos
+        """), {"p": plan_id, "t": tipo, "r": ruta, "m": mime, "n": nombre, "u": uid,
+               "d": json.dumps(datos) if datos else None})
         db.commit()
     except Exception:
         db.rollback()
