@@ -6,7 +6,8 @@ Corre al abrir RECARGAS (GET /recargas/control); solo LEE cortes_dia, nunca lo c
 - Recargas Mayoreo: el módulo palomea en su corte qué persona paga y cuánto. Si lo escribió a mano, se
   busca el nombre; si no se reconoce, o vienen varias y no alcanza para todas, se marca a mano.
 - El pago cuenta hasta que dirección le pone palomita a las recargas de ese corte (cortes_dia.recarga_revisada).
-  Mientras, la recarga sigue en DEBEN como "falta revisar".
+  Mientras, la recarga sigue en DEBEN como "falta revisar" y este reparto es solo la SUGERENCIA: en
+  PENDIENTES quien revisa elige qué recargas paga el corte (revisar_corte). Ya con palomita no se toca.
 - Si el corte se corrige a menos, sus pagos se quitan y se vuelven a repartir.
 """
 import re
@@ -15,7 +16,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app import models
 
@@ -46,6 +47,99 @@ def por_revisar(db: Session, ids=None) -> dict:
     if ids is not None:
         q = q.filter(P.recarga_id.in_(list(ids) or [-1]))
     return dict(q.group_by(P.recarga_id).all())
+
+
+CANALES = (("telcel", "adicional_recargas"), ("yovoy", "adicional_transporte"), ("mayoreo", "adicional_mayoreo"))
+
+
+def _monto(valor) -> Decimal:
+    return max(CERO, Decimal(str(valor or 0)).quantize(Decimal("0.01")))
+
+
+def _candado(db: Session) -> None:
+    # Una a la vez: dos personas en RECARGAS no deben descontar doble
+    db.execute(text("SELECT pg_advisory_xact_lock(7264301)"))
+
+
+def _opciones(db: Session, corte, canal: str) -> list:
+    """[(recarga, lo que falta)] que ese corte puede estar pagando. Solo cuenta lo ya revisado de otros cortes."""
+    filas = (db.query(R).filter(R.cancelada.is_(False), R.deuda > 0, R.modulo_id == corte.modulo_id,
+                                R.compania == ("telcel" if canal == "mayoreo" else canal),
+                                R.persona_id.isnot(None) if canal == "mayoreo" else R.persona_id.is_(None),
+                                or_(R.pagada_fecha.is_(None), sin_palomita()))
+             .order_by(R.fecha, func.coalesce(R.orden, 1000000), R.id).all())
+    ids = [r.id for r in filas]
+    total, revisar = abonado(db, ids), por_revisar(db, ids)
+    faltan = [(r, r.deuda - (total.get(r.id) or CERO) + (revisar.get(r.id) or CERO)) for r in filas]
+    return [(r, f) for r, f in faltan if f > 0]
+
+
+def cortes_por_revisar(db: Session) -> list:
+    personas = {p.id: p.nombre for p in db.query(models.RecargaPersona).all()}
+    cortes = (db.query(C).options(joinedload(C.modulo))
+              .filter(C.revisado_direccion.is_(True), C.recarga_revisada.isnot(True),
+                      or_(C.adicional_recargas > 0, C.adicional_transporte > 0, C.adicional_otros > 0,
+                          C.adicional_mayoreo > 0))
+              .order_by(C.fecha.desc(), C.id).all())
+    sugeridas = {(p.corte_id, p.recarga_id) for p in db.query(P).filter(P.corte_id.in_([c.id for c in cortes] or [-1]))}
+    salida = []
+    for c in cortes:
+        canales = []
+        for canal, campo in CANALES:
+            monto = _monto(getattr(c, campo))
+            if monto > 0:
+                canales.append({
+                    "canal": canal, "monto": float(monto),
+                    "opciones": [{"id": r.id, "fecha": r.fecha.isoformat(), "persona": personas.get(r.persona_id),
+                                  "debe": float(f), "sugerida": (c.id, r.id) in sugeridas}
+                                 for r, f in _opciones(db, c, canal)],
+                })
+        salida.append({"id": c.id, "modulo": c.modulo.nombre if c.modulo else "", "fecha": c.fecha.isoformat(),
+                       "centro_pagos": float(_monto(c.adicional_otros)),
+                       "para": c.adicional_mayoreo_para or None, "canales": canales})
+    return salida
+
+
+def revisar_corte(db: Session, corte_id: int, elegidas: list) -> None:
+    """Palomita: descuenta del dinero del corte las recargas que eligió quien revisa."""
+    _candado(db)
+    corte = db.query(C).filter(C.id == corte_id).with_for_update(of=C).first()
+    if not corte:
+        raise LookupError("Corte no encontrado")
+    if not corte.revisado_direccion:
+        raise ValueError("Primero marca el corte como revisado en CORTES")
+    if corte.recarga_revisada:
+        raise ValueError("Ese corte ya tiene palomita")
+    pendientes = set(elegidas)
+    reparto = []
+    for canal, campo in CANALES:
+        validas = [r for r, _ in _opciones(db, corte, canal) if r.id in pendientes]
+        pendientes -= {r.id for r in validas}
+        if validas:
+            reparto.append((canal, _monto(getattr(corte, campo)), validas))
+    if pendientes:
+        raise ValueError("Alguna recarga ya cambió. Vuelve a abrir PENDIENTES")
+
+    for canal, _ in CANALES:
+        _quitar_pagos(db, corte.id, canal)
+    for canal, libre, recargas in reparto:
+        # Si otro corte sin revisar la tenía sugerida, se le quita: manda lo que eligió la persona
+        for otro, su_canal in (db.query(P.corte_id, P.canal).outerjoin(C, C.id == P.corte_id)
+                               .filter(P.recarga_id.in_([r.id for r in recargas]), C.recarga_revisada.isnot(True))
+                               .distinct().all()):
+            _quitar_pagos(db, otro, su_canal)
+        previos = abonado(db, [r.id for r in recargas])
+        for r in recargas:
+            falta = r.deuda - (previos.get(r.id) or CERO)
+            pago = min(falta, libre)
+            if pago <= 0:
+                raise ValueError("El dinero del corte no alcanza para todas las que elegiste")
+            db.add(P(recarga_id=r.id, corte_id=corte.id, canal=canal, monto=pago))
+            if pago == falta:
+                r.pagada_fecha = corte.fecha
+            libre -= pago
+    corte.recarga_revisada = True
+    db.commit()
 
 
 def _quitar_pagos(db: Session, corte_id: int, canal: str) -> None:
@@ -193,13 +287,13 @@ def deuda_del_modulo(db: Session, modulo_id: int) -> dict:
 
 
 def descontar_cortes(db: Session, hoy: date) -> None:
-    # Una a la vez: dos personas abriendo RECARGAS no deben descontar doble
-    db.execute(text("SELECT pg_advisory_xact_lock(7264301)"))
+    _candado(db)
     con_pagos = db.query(P.corte_id).distinct()
+    sin_revisar = C.recarga_revisada.isnot(True)
     cortes = (
         db.query(C.id, C.fecha, C.modulo_id, C.adicional_recargas, C.adicional_transporte,
                  C.adicional_mayoreo, C.adicional_mayoreo_para)
-        .filter(C.fecha >= max(DESDE, hoy - timedelta(days=DIAS_ATRAS)))
+        .filter(sin_revisar, C.fecha >= max(DESDE, hoy - timedelta(days=DIAS_ATRAS)))
         .filter(or_(C.adicional_recargas > 0, C.adicional_transporte > 0, C.adicional_mayoreo > 0,
                     C.id.in_(con_pagos)))
         .order_by(C.fecha, C.id).all()
@@ -208,5 +302,5 @@ def descontar_cortes(db: Session, hoy: date) -> None:
     for c in cortes:
         for canal, valor in (("telcel", c.adicional_recargas), ("yovoy", c.adicional_transporte),
                              ("mayoreo", c.adicional_mayoreo)):
-            _aplicar(db, c, canal, max(CERO, Decimal(str(valor or 0)).quantize(Decimal("0.01"))), personas)
+            _aplicar(db, c, canal, _monto(valor), personas)
     db.commit()

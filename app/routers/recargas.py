@@ -6,7 +6,7 @@ marca pagada o el módulo la paga en su corte (app/recargas_cortes.py). No toca 
 import logging
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -18,7 +18,8 @@ from app import models
 from app.config import get_current_user
 from app.database import get_db
 from app.recargas_cortes import (
-    abonado, descontar_cortes, deuda_del_modulo, personas_que_deben, por_revisar, sin_palomita,
+    abonado, cortes_por_revisar, descontar_cortes, deuda_del_modulo, personas_que_deben, por_revisar,
+    revisar_corte, sin_palomita,
 )
 
 router = APIRouter()
@@ -46,6 +47,11 @@ class SaldoNuevo(BaseModel):
     compania: Literal["telcel", "yovoy"]
     fecha: date
     monto: Decimal = Field(..., gt=0, le=10000000, decimal_places=2)
+
+
+class RevisionCorte(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recargas: List[int] = Field(default_factory=list, max_length=200)  # las que paga el corte
 
 
 class TelefonoCambio(BaseModel):
@@ -170,6 +176,31 @@ def cancelar_saldo(saldo_id: int, db: Session = Depends(get_db),
     s.cancelada = True
     s.cancelada_por_id = usuario.id
     db.commit()
+    return {"ok": True}
+
+
+@router.get("/por-revisar")
+def por_revisar_cortes(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_control)):
+    """PENDIENTES: cortes ya revisados cuyo dinero de recargas falta revisar, con lo que debe el módulo."""
+    try:
+        descontar_cortes(db, _hoy())
+    except Exception:
+        db.rollback()
+        log.exception("Recargas: no se pudieron descontar los cortes")
+    return cortes_por_revisar(db)
+
+
+@router.put("/cortes/{corte_id}/revisar")
+def dar_palomita(corte_id: int, body: RevisionCorte, db: Session = Depends(get_db),
+                 _: models.Usuario = Depends(solo_control)):
+    try:
+        revisar_corte(db, corte_id, body.recargas)
+    except LookupError as e:
+        db.rollback()
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(e))
     return {"ok": True}
 
 
