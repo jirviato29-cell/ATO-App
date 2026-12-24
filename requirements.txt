@@ -62,5 +62,5 @@ twilio
 anthropic==0.95.0
 Pillow==12.1.1
 cryptography==50.0.2
-pdfplumber==0.11.11
+pdfplumber==0.11.9
 pypdf==7.4.2
