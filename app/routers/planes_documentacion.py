@@ -347,6 +347,10 @@ def subir(
     if tipo in SON_PDF:
         if real != "application/pdf":
             raise HTTPException(status_code=400, detail=f"{DOCUMENTOS[tipo]} debe ser un archivo PDF")
+        motivo = contrato_telcel.motivo_no_original(contenido)
+        if motivo:
+            raise HTTPException(status_code=400, detail=(
+                f"{DOCUMENTOS[tipo]}: el archivo {motivo}. Sube el PDF original, tal como se descarga de Telcel"))
         mime, ext = real, "pdf"
     else:
         if real is None or real == "application/pdf":
@@ -357,6 +361,8 @@ def subir(
     ruta = f"{plan_id}/{tipo}-{uuid.uuid4().hex}.{ext}"
     db.rollback()  # suelta la conexión mientras se sube
     datos = contrato_telcel.leer_contrato(contenido) if tipo == "contrato" else None
+    if datos and datos.get("error") and not contrato_telcel.menciona_telcel(contenido):
+        raise HTTPException(status_code=400, detail="Ese PDF no es el contrato de Telcel. Revisa que sea el archivo correcto")
     try:
         _bucket().upload(path=ruta, file=contenido, file_options={"content-type": mime, "upsert": "false"})
     except Exception:

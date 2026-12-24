@@ -68,6 +68,37 @@ def _busca(patron: str, texto: str) -> str:
     return m.group(1) if m else ""
 
 
+def _es_escaneo(pagina) -> bool:
+    """Casi sin texto y con una imagen que cubre al menos media hoja."""
+    if len(pagina.chars) >= 50:
+        return False
+    hoja = float(pagina.width) * float(pagina.height)
+    return any((i["x1"] - i["x0"]) * (i["bottom"] - i["top"]) >= hoja / 2 for i in pagina.images)
+
+
+def motivo_no_original(contenido: bytes) -> Optional[str]:
+    """Por qué no se acepta un PDF al subirlo; None = se acepta. Rechaza fotos y escaneos."""
+    try:
+        with pdfplumber.open(io.BytesIO(contenido)) as pdf:
+            if not pdf.pages:
+                return "no tiene hojas"
+            if _es_escaneo(pdf.pages[0]):
+                return "viene escaneado o en foto"
+    except Exception:
+        return "está dañado o no se puede abrir"
+    return None
+
+
+def menciona_telcel(contenido: bytes) -> bool:
+    """Contrato de Telcel con un acomodo que todavía no sabemos leer: se acepta, y administración ve el aviso."""
+    try:
+        with pdfplumber.open(io.BytesIO(contenido)) as pdf:
+            texto = "".join(c["text"] for c in pdf.pages[0].chars if c["text"].strip()).upper()
+    except Exception:
+        return False
+    return "CONTRATO" in texto and ("TELCEL" in texto or "DIPSA" in texto)
+
+
 def leer_contrato(contenido: bytes) -> dict:
     """Regresa los datos, o {"error": ...} si el PDF no es el contrato original."""
     base = {"v": VERSION}
