@@ -3,8 +3,8 @@
 Corre al abrir RECARGAS (GET /recargas/control); solo LEE cortes_dia, nunca lo cambia.
 - Recargas Telcel y YOVOY del corte: pagan la recarga más vieja que deba el módulo. Si no alcanza,
   queda como abono.
-- Recargas Mayoreo: pagan a la persona cuyo nombre viene en "para quién". Si no se reconoce el nombre, o
-  vienen varias y no alcanza para todas, no se aplica: se marca a mano.
+- Recargas Mayoreo: el módulo palomea en su corte qué persona paga y cuánto. Si lo escribió a mano, se
+  busca el nombre; si no se reconoce, o vienen varias y no alcanza para todas, se marca a mano.
 - Si el corte se corrige a menos, sus pagos se quitan y se vuelven a repartir.
 """
 import re
@@ -48,38 +48,62 @@ def _quitar_pagos(db: Session, corte_id: int, canal: str) -> None:
     db.flush()
 
 
-def _aplicar(db: Session, corte, canal: str, monto: Decimal, personas: list) -> None:
-    pagos = db.query(P).filter(P.corte_id == corte.id, P.canal == canal).all()
-    aplicado = sum((p.monto for p in pagos), CERO)
-    if aplicado > monto:
-        _quitar_pagos(db, corte.id, canal)
-        aplicado = CERO
-    if aplicado >= monto:
-        return
+def _grupos_mayoreo(corte, monto: Decimal, personas: list) -> list:
+    """[(ids de personas, monto)]. Lo palomeado en el corte llega como "PONCE NUEVO $600, RAMIREZ $600"."""
+    del_modulo = [p for p in personas if p.modulo_id == corte.modulo_id]
+    por_nombre = {p.nombre: p.id for p in del_modulo}
+    partes = [re.fullmatch(r"(.+) \$(\d+(?:\.\d{1,2})?)", x.strip())
+              for x in (corte.adicional_mayoreo_para or "").split(",")]
+    if all(x and x[1] in por_nombre for x in partes):
+        detalle = {}
+        for x in partes:
+            detalle[por_nombre[x[1]]] = detalle.get(por_nombre[x[1]], CERO) + Decimal(x[2])
+        if sum(detalle.values()) == monto:
+            return [([pid], m) for pid, m in detalle.items()]
+    # Escrito a mano: se busca el nombre en el texto
+    para = _palabras(corte.adicional_mayoreo_para)
+    quienes = [p.id for p in del_modulo if _palabras(p.nombre) & para]
+    return [(quienes, monto)] if quienes else []
 
-    compania = "telcel" if canal == "mayoreo" else canal
-    base = db.query(R).filter(R.cancelada.is_(False), R.deuda > 0, R.compania == compania,
-                              R.modulo_id == corte.modulo_id)
-    if canal == "mayoreo":
-        para = _palabras(corte.adicional_mayoreo_para)
-        quienes = [p.id for p in personas if p.modulo_id == corte.modulo_id and _palabras(p.nombre) & para]
-        if not quienes:
-            return
-        base = base.filter(R.persona_id.in_(quienes))
+
+def _aplicar(db: Session, corte, canal: str, monto: Decimal, personas: list) -> None:
+    pagos = db.query(P, R.persona_id).join(R, R.id == P.recarga_id).filter(
+        P.corte_id == corte.id, P.canal == canal).all()
+    if monto <= 0:
+        grupos = []
+    elif canal == "mayoreo":
+        grupos = _grupos_mayoreo(corte, monto, personas)
     else:
-        base = base.filter(R.persona_id.is_(None))
+        grupos = [(None, monto)]
+
+    def usado(quienes):
+        return sum((p.monto for p, persona in pagos if quienes is None or persona in quienes), CERO)
+
+    # Corrigieron el corte (menos dinero u otra persona): se quita y se reparte de nuevo
+    if any(usado(q) > m for q, m in grupos) or sum((usado(q) for q, _ in grupos), CERO) != usado(None):
+        _quitar_pagos(db, corte.id, canal)
+        pagos = []
+    for quienes, m in grupos:
+        if usado(quienes) < m:
+            _repartir(db, corte, canal, quienes, m - usado(quienes), {p.recarga_id: p for p, _ in pagos})
+
+
+def _repartir(db: Session, corte, canal: str, quienes, monto: Decimal, pagos: dict) -> None:
+    base = db.query(R).filter(R.cancelada.is_(False), R.deuda > 0, R.modulo_id == corte.modulo_id,
+                              R.compania == ("telcel" if canal == "mayoreo" else canal),
+                              R.persona_id.is_(None) if quienes is None else R.persona_id.in_(quienes))
 
     # Lo que ya se marcó Pagada a mano ese mismo día es este mismo dinero: no se cobra dos veces
     a_mano = base.filter(R.pagada_fecha == corte.fecha, R.pagada_por_id.isnot(None)).all()
     previos = abonado(db, [r.id for r in a_mano])
-    libre = monto - aplicado - sum((r.deuda - (previos.get(r.id) or CERO) for r in a_mano), CERO)
+    libre = monto - sum((r.deuda - (previos.get(r.id) or CERO) for r in a_mano), CERO)
     if libre <= 0:
         return
 
     deben = (base.filter(R.pagada_fecha.is_(None), R.fecha <= corte.fecha)
              .order_by(R.fecha, func.coalesce(R.orden, 1000000), R.id).with_for_update().all())
     previos = abonado(db, [r.id for r in deben])
-    if canal == "mayoreo" and len({r.persona_id for r in deben}) > 1:
+    if len({r.persona_id for r in deben}) > 1:
         if libre < sum((r.deuda - (previos.get(r.id) or CERO) for r in deben), CERO):
             return
     for r in deben:
@@ -89,15 +113,35 @@ def _aplicar(db: Session, corte, canal: str, monto: Decimal, personas: list) -> 
         pago = min(falta, libre)
         if pago <= 0:
             continue
-        ya = next((p for p in pagos if p.recarga_id == r.id and p in db), None) if aplicado else None
-        if ya:
-            ya.monto += pago
+        if r.id in pagos:
+            pagos[r.id].monto += pago
         else:
             db.add(P(recarga_id=r.id, corte_id=corte.id, canal=canal, monto=pago))
         if pago == falta:
             r.pagada_fecha = corte.fecha
         libre -= pago
     db.flush()
+
+
+def personas_que_deben(db: Session, modulo_id: int, hoy: date) -> list:
+    """Lo que debe cada persona del módulo SIN contar el corte de hoy, para palomearlo o corregirlo ahí."""
+    corte = db.query(C.id).filter(C.modulo_id == modulo_id, C.fecha == hoy).first()
+    de_hoy = db.query(P).filter(P.corte_id == corte.id, P.canal == "mayoreo").all() if corte else []
+    hoy_pago = {p.recarga_id: p.monto for p in de_hoy}
+    filas = (
+        db.query(R, models.RecargaPersona.nombre)
+        .join(models.RecargaPersona, models.RecargaPersona.id == R.persona_id)
+        .filter(R.cancelada.is_(False), R.deuda > 0, R.compania == "telcel", R.modulo_id == modulo_id,
+                R.pagada_por_id.is_(None),
+                or_(R.pagada_fecha.is_(None), R.id.in_(list(hoy_pago) or [-1])))
+        .all()
+    )
+    previos = abonado(db, [r.id for r, _ in filas])
+    total = {}
+    for r, nombre in filas:
+        falta = r.deuda - (previos.get(r.id) or CERO) + hoy_pago.get(r.id, CERO)
+        total[nombre] = total.get(nombre, CERO) + falta
+    return [{"nombre": n, "debe": float(m)} for n, m in sorted(total.items()) if m > 0]
 
 
 def descontar_cortes(db: Session, hoy: date) -> None:

@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.config import get_current_user
 from app.database import get_db
-from app.recargas_cortes import abonado, descontar_cortes
+from app.recargas_cortes import abonado, descontar_cortes, personas_que_deben
 
 router = APIRouter()
 log = logging.getLogger("uvicorn.error")
@@ -166,6 +166,20 @@ def cancelar_saldo(saldo_id: int, db: Session = Depends(get_db),
     s.cancelada_por_id = usuario.id
     db.commit()
     return {"ok": True}
+
+
+@router.get("/en-mi-corte")
+def en_mi_corte(db: Session = Depends(get_db), usuario: models.Usuario = Depends(get_current_user)):
+    """Para el corte: personas de mayoreo que deben en el módulo de quien entra. Nada de otros módulos."""
+    if not usuario.modulo_id:
+        return []
+    modulo_id = usuario.modulo_id
+    try:
+        descontar_cortes(db, _hoy())
+    except Exception:
+        db.rollback()
+        log.exception("Recargas: no se pudieron descontar los cortes")
+    return personas_que_deben(db, modulo_id, _hoy())
 
 
 @router.get("/control")
