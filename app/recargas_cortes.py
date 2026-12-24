@@ -144,6 +144,34 @@ def personas_que_deben(db: Session, modulo_id: int, hoy: date) -> list:
     return [{"nombre": n, "debe": float(m)} for n, m in sorted(total.items()) if m > 0]
 
 
+_MESES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
+
+
+def deuda_del_modulo(db: Session, modulo_id: int) -> dict:
+    """Lo que falta por pagar del módulo y de sus personas de mayoreo, agrupado para verlo de un vistazo."""
+    modulo = db.get(models.Modulo, modulo_id)
+    personas = {p.id: p.nombre for p in db.query(models.RecargaPersona).all()}
+    deben = (db.query(R).filter(R.cancelada.is_(False), R.deuda > 0, R.modulo_id == modulo_id,
+                                R.pagada_fecha.is_(None)).order_by(R.fecha, R.id).all())
+    previos = abonado(db, [r.id for r in deben])
+    grupos = {}
+    for r in deben:   # vienen por fecha: el primero de cada grupo es el más viejo
+        g = grupos.setdefault((r.persona_id, r.compania), {"debe": CERO, "n": 0, "desde": r.fecha})
+        g["debe"] += r.deuda - (previos.get(r.id) or CERO)
+        g["n"] += 1
+    lineas = []
+    for (persona_id, compania), g in sorted(grupos.items(), key=lambda x: (
+            x[0][0] is not None, personas.get(x[0][0], ""), x[0][1])):
+        dia = f"{g['desde'].day} {_MESES[g['desde'].month - 1]}"
+        cuantas = f"{g['n']} recargas desde el {dia}" if g["n"] > 1 else f"recarga del {dia}"
+        lineas.append({
+            "nombre": personas.get(persona_id, modulo.nombre) if persona_id else modulo.nombre,
+            "debe": float(g["debe"]),
+            "detalle": f"{'YOVOY' if compania == 'yovoy' else 'Telcel'}, {cuantas}",
+        })
+    return {"modulo": modulo.nombre, "total": sum(x["debe"] for x in lineas), "lineas": lineas}
+
+
 def descontar_cortes(db: Session, hoy: date) -> None:
     # Una a la vez: dos personas abriendo RECARGAS no deben descontar doble
     db.execute(text("SELECT pg_advisory_xact_lock(7264301)"))

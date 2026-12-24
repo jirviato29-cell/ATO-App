@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.config import get_current_user
 from app.database import get_db
-from app.recargas_cortes import abonado, descontar_cortes, personas_que_deben
+from app.recargas_cortes import abonado, descontar_cortes, deuda_del_modulo, personas_que_deben
 
 router = APIRouter()
 log = logging.getLogger("uvicorn.error")
@@ -180,6 +180,20 @@ def en_mi_corte(db: Session = Depends(get_db), usuario: models.Usuario = Depends
         db.rollback()
         log.exception("Recargas: no se pudieron descontar los cortes")
     return personas_que_deben(db, modulo_id, _hoy())
+
+
+@router.get("/mi-modulo")
+def mi_modulo(db: Session = Depends(get_db), usuario: models.Usuario = Depends(get_current_user)):
+    """Deuda de recargas del módulo de quien entra (franja de TICKETS DE VENTA). Nada de otros módulos."""
+    modulo_id = usuario.modulo_id
+    if not modulo_id:
+        return None
+    try:
+        descontar_cortes(db, _hoy())
+    except Exception:
+        db.rollback()
+        log.exception("Recargas: no se pudieron descontar los cortes")
+    return deuda_del_modulo(db, modulo_id)
 
 
 @router.get("/control")
