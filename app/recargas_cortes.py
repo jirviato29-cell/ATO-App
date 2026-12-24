@@ -5,6 +5,8 @@ Corre al abrir RECARGAS (GET /recargas/control); solo LEE cortes_dia, nunca lo c
   queda como abono.
 - Recargas Mayoreo: el módulo palomea en su corte qué persona paga y cuánto. Si lo escribió a mano, se
   busca el nombre; si no se reconoce, o vienen varias y no alcanza para todas, se marca a mano.
+- El pago cuenta hasta que dirección le pone palomita a las recargas de ese corte (cortes_dia.recarga_revisada).
+  Mientras, la recarga sigue en DEBEN como "falta revisar".
 - Si el corte se corrige a menos, sus pagos se quitan y se vuelven a repartir.
 """
 import re
@@ -12,7 +14,7 @@ import unicodedata
 from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, or_, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app import models
@@ -35,6 +37,15 @@ def abonado(db: Session, ids) -> dict:
         return {}
     return dict(db.query(P.recarga_id, func.sum(P.monto)).filter(P.recarga_id.in_(ids))
                 .group_by(P.recarga_id).all())
+
+
+def por_revisar(db: Session, ids=None) -> dict:
+    """{recarga: monto} puesto en cortes a los que dirección todavía no les da palomita."""
+    q = (db.query(P.recarga_id, func.sum(P.monto)).outerjoin(C, C.id == P.corte_id)
+         .filter(C.recarga_revisada.isnot(True)))
+    if ids is not None:
+        q = q.filter(P.recarga_id.in_(list(ids) or [-1]))
+    return dict(q.group_by(P.recarga_id).all())
 
 
 def _quitar_pagos(db: Session, corte_id: int, canal: str) -> None:
@@ -147,17 +158,25 @@ def personas_que_deben(db: Session, modulo_id: int, hoy: date) -> list:
 _MESES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
 
 
+def sin_palomita():
+    """Condición: ya viene completa en un corte, pero dirección no la ha revisado (y nadie la marcó a mano)."""
+    ids = (select(P.recarga_id).outerjoin(C, C.id == P.corte_id).where(C.recarga_revisada.isnot(True)))
+    return and_(R.pagada_fecha.isnot(None), R.pagada_por_id.is_(None), R.id.in_(ids))
+
+
 def deuda_del_modulo(db: Session, modulo_id: int) -> dict:
     """Lo que falta por pagar del módulo y de sus personas de mayoreo, agrupado para verlo de un vistazo."""
     modulo = db.get(models.Modulo, modulo_id)
     personas = {p.id: p.nombre for p in db.query(models.RecargaPersona).all()}
     deben = (db.query(R).filter(R.cancelada.is_(False), R.deuda > 0, R.modulo_id == modulo_id,
-                                R.pagada_fecha.is_(None)).order_by(R.fecha, R.id).all())
+                                or_(R.pagada_fecha.is_(None), sin_palomita())).order_by(R.fecha, R.id).all())
     previos = abonado(db, [r.id for r in deben])
+    revisar = por_revisar(db, [r.id for r in deben])
     grupos = {}
     for r in deben:   # vienen por fecha: el primero de cada grupo es el más viejo
-        g = grupos.setdefault((r.persona_id, r.compania), {"debe": CERO, "n": 0, "desde": r.fecha})
-        g["debe"] += r.deuda - (previos.get(r.id) or CERO)
+        g = grupos.setdefault((r.persona_id, r.compania), {"debe": CERO, "revisar": CERO, "n": 0, "desde": r.fecha})
+        g["debe"] += r.deuda - (previos.get(r.id) or CERO) + (revisar.get(r.id) or CERO)
+        g["revisar"] += revisar.get(r.id) or CERO
         g["n"] += 1
     lineas = []
     for (persona_id, compania), g in sorted(grupos.items(), key=lambda x: (
@@ -167,6 +186,7 @@ def deuda_del_modulo(db: Session, modulo_id: int) -> dict:
         lineas.append({
             "nombre": personas.get(persona_id, modulo.nombre) if persona_id else modulo.nombre,
             "debe": float(g["debe"]),
+            "por_revisar": float(g["revisar"]),
             "detalle": f"{'YOVOY' if compania == 'yovoy' else 'Telcel'}, {cuantas}",
         })
     return {"modulo": modulo.nombre, "total": sum(x["debe"] for x in lineas), "lineas": lineas}

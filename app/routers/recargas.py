@@ -11,12 +11,15 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import not_, or_
 from sqlalchemy.orm import Session
 
 from app import models
 from app.config import get_current_user
 from app.database import get_db
-from app.recargas_cortes import abonado, descontar_cortes, deuda_del_modulo, personas_que_deben
+from app.recargas_cortes import (
+    abonado, descontar_cortes, deuda_del_modulo, personas_que_deben, por_revisar, sin_palomita,
+)
 
 router = APIRouter()
 log = logging.getLogger("uvicorn.error")
@@ -120,6 +123,7 @@ def historial(compania: Literal["telcel", "yovoy"], db: Session = Depends(get_db
               _: models.Usuario = Depends(solo_control)):
     modulos = {m.id: m.nombre for m in db.query(models.Modulo).all()}
     personas = {p.id: p.nombre for p in db.query(models.RecargaPersona).all()}
+    revisar = por_revisar(db)
     filas = []
     for m, saldo in reversed(_movimientos(db, compania)):
         fila = {"id": m.id, "fecha": m.fecha.isoformat(), "saldo": float(saldo) if saldo is not None else None}
@@ -131,6 +135,7 @@ def historial(compania: Literal["telcel", "yovoy"], db: Session = Depends(get_db
                 modulo_id=m.modulo_id, modulo=modulos.get(m.modulo_id, ""), persona_id=m.persona_id,
                 persona=personas.get(m.persona_id), concepto=m.concepto, telefono=m.telefono,
                 pagada_fecha=m.pagada_fecha.isoformat() if m.pagada_fecha else None,
+                falta_revisar=m.id in revisar and m.pagada_por_id is None,
             )
         filas.append(fila)
     return filas
@@ -210,16 +215,20 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
     nombres_persona = {p.id: p.nombre for p in personas}
     R = models.RecargaControl
     base = db.query(R).filter(R.cancelada.is_(False), R.deuda > 0)
-    deben = base.filter(R.pagada_fecha.is_(None)).order_by(R.fecha, R.id).all()
+    # Hasta que dirección le da palomita al dinero del corte, sigue en DEBEN
+    deben = base.filter(or_(R.pagada_fecha.is_(None), sin_palomita())).order_by(R.fecha, R.id).all()
     pagadas = (
-        base.filter(R.pagada_fecha.isnot(None))
+        base.filter(R.pagada_fecha.isnot(None), not_(sin_palomita()))
         .order_by(R.pagada_fecha.desc(), R.id.desc()).limit(50).all()
     )
 
     abonos = abonado(db, [r.id for r in deben + pagadas])
+    revisar = por_revisar(db, [r.id for r in deben])
+    ids_deben = {r.id for r in deben}
 
     def fila(r):
-        abono = float(abonos.get(r.id) or 0)
+        falta_revisar = float(revisar.get(r.id) or 0)
+        abono = float(abonos.get(r.id) or 0) - falta_revisar
         return {
             "id": r.id,
             "fecha": r.fecha.isoformat(),
@@ -230,11 +239,12 @@ def control(db: Session = Depends(get_db), _: models.Usuario = Depends(solo_cont
             "persona": nombres_persona.get(r.persona_id),
             "deuda": float(r.deuda),
             "abonado": abono,
+            "por_revisar": falta_revisar,
             "en_corte": abono > 0 and r.pagada_por_id is None,
             "recarga": float(r.recarga),
             "telefono": r.telefono,
             "concepto": r.concepto,
-            "pagada_fecha": r.pagada_fecha.isoformat() if r.pagada_fecha else None,
+            "pagada_fecha": r.pagada_fecha.isoformat() if r.pagada_fecha and r.id not in ids_deben else None,
         }
 
     return {
