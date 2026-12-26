@@ -1,5 +1,8 @@
 import re
+from datetime import timezone
 from io import BytesIO
+from typing import Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -254,8 +257,9 @@ def _fecha_dd_mes(iso: str) -> str:
         return str(iso)
 
 
-def _incubadora_lineas(db: Session, nomina, fila) -> list:
-    """Chips de incubadora que se pagaron en esta nómina, solo sección cadena.
+def _incubadora_lineas(db: Session, nomina, fila, solo_cadena: bool = True) -> list:
+    """Chips de incubadora que se pagaron en esta nómina. El recibo los pide solo
+    para la sección cadena; "Chips pagados" usa solo_cadena=False.
 
     Nóminas nuevas: los guarda crear/recalcular en fila["incubadora_chips"].
     Nóminas viejas: se reconstruyen por fecha_validacion desde la nómina
@@ -263,7 +267,7 @@ def _incubadora_lineas(db: Session, nomina, fila) -> list:
     la siguiente (una nómina recalculada paga chips validados después de
     crearse). Si ninguna ventana suma exactamente fila["incubadora"] no se
     mandan líneas (el recibo sigue mostrando solo el total)."""
-    if (fila.get("seccion") or "").strip() != "cadena":
+    if solo_cadena and (fila.get("seccion") or "").strip() != "cadena":
         return []
 
     guardados = fila.get("incubadora_chips")
@@ -507,3 +511,168 @@ def mi_recibo_detalle(
         "dias_congelados": len(fechas_congeladas),
         "congelado": bool(fechas_congeladas),
     }
+
+
+# ── Chips pagados por nómina (pestaña de Mis Chips Vendidos, solo lectura) ────
+
+def _fecha_mx(dt):
+    """Día en México de un timestamp de la BD (sin zona = UTC)."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return str(dt.astimezone(ZoneInfo("America/Mexico_City")).date())
+
+
+def _linea_chip(c) -> dict:
+    return {
+        "id": c.id,
+        "fecha": str(c.fecha),
+        "numero_telefono": c.numero_telefono,
+        "tipo_chip": c.tipo_chip,
+        "comision": round(float(c.comision or 0), 2),
+        "incubadora": False,
+    }
+
+
+@router.get("/mis-chips-pagados")
+def mis_chips_pagados(
+    empleado_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user),
+):
+    """Chips pagados del empleado, agrupados por nómina (la más nueva primero).
+
+    venta_chips no guarda en qué nómina se pagó cada chip, así que se usa la misma
+    regla con la que se calcula la columna Chips de la nómina
+    (services.obtener_desglose_comisiones_por_empleado): validado, no cancelado, no
+    incubadora y FECHA DE VENTA dentro del periodo de su sección, sin los días
+    congelados. Los de Incubadora salen de lo que la nómina guardó al pagarlos.
+
+    Si dos nóminas cubren la misma fecha (pruebas o repetidas), el chip va en la
+    más nueva. Una fila con Chips en $0 no pagó chips, aunque los haya en el periodo.
+    """
+    uid = current_user.id
+    if empleado_id is not None and empleado_id != current_user.id:
+        if not current_user.is_admin:
+            raise HTTPException(403, "Solo administradores pueden ver los chips de otro empleado")
+        uid = empleado_id
+
+    nominas = db.query(models.Nomina).order_by(models.Nomina.creado_en.desc()).all()
+    filas = [
+        (nomina, fila)
+        for nomina in nominas
+        for fila in (nomina.datos or [])
+        if isinstance(fila, dict) and uid in (fila.get("usuario_ids") or [])
+    ]
+
+    # Una sola consulta de chips y una de congelamiento para todas las nóminas.
+    ids = sorted({i for _, fila in filas for i in fila["usuario_ids"]})
+    periodos = [p for p in (_periodo_de_fila(n, f) for n, f in filas) if p[0] and p[1]]
+    chips: list = []
+    congelados: dict = {}
+    if periodos:
+        desde, hasta = min(p[0] for p in periodos), max(p[1] for p in periodos)
+        chips = (
+            db.query(models.VentaChip)
+            .filter(
+                models.VentaChip.empleado_id.in_(ids),
+                models.VentaChip.cancelada == False,
+                models.VentaChip.es_incubadora == False,
+                models.VentaChip.validado == True,
+                models.VentaChip.numero_telefono.isnot(None),
+                models.VentaChip.comision > 0,
+                models.VentaChip.fecha.between(desde, hasta),
+            )
+            .all()
+        )
+        congelados = dias_congelados_batch(db, ids, desde, hasta)
+
+    asignados: set = set()
+    grupos: dict = {}
+
+    for nomina, fila in filas:
+        pagado_chips = round(float(fila.get("chips", 0) or 0), 2)
+        pagado_inc = round(float(fila.get("incubadora", 0) or 0), 2)
+        inicio, fin = _periodo_de_fila(nomina, fila)
+        lineas: list = []
+        num_congelados = 0
+
+        if pagado_chips > 0 and inicio and fin:
+            en_periodo = [
+                c for c in chips
+                if c.empleado_id in fila["usuario_ids"]
+                and inicio <= c.fecha <= fin
+                # Validado después de crear la nómina: esa nómina no lo pagó.
+                and not (c.fecha_validacion and c.fecha_validacion > nomina.creado_en)
+            ]
+            libres = [c for c in en_periodo if c.id not in asignados]
+            if en_periodo and not libres:
+                pagado_chips = 0.0  # nómina repetida: ya salieron en una más nueva
+            for c in libres:
+                asignados.add(c.id)
+                if aplicar_congelamiento(1, c.fecha in congelados.get(c.empleado_id, set()))[0]:
+                    lineas.append(_linea_chip(c))
+                else:
+                    num_congelados += 1
+
+        if pagado_inc > 0:
+            for ch in _incubadora_lineas(db, nomina, fila, solo_cadena=False):
+                if ch["id"] not in asignados:
+                    asignados.add(ch["id"])
+                    lineas.append({**ch, "incubadora": True})
+
+        total = round(pagado_chips + pagado_inc, 2)
+        if total <= 0:
+            continue
+
+        g = grupos.setdefault(nomina.id, {
+            "nomina_id": nomina.id,
+            "etiqueta": nomina.etiqueta,
+            "fecha": _fecha_mx(nomina.creado_en),
+            "periodo": {"inicio": str(inicio), "fin": str(fin)} if inicio and fin else None,
+            "total_pagado": 0.0,
+            "chips_congelados": 0,
+            "chips": [],
+            "_orden": nomina.creado_en,
+        })
+        g["total_pagado"] = round(g["total_pagado"] + total, 2)
+        g["chips_congelados"] += num_congelados
+        g["chips"].extend(lineas)
+
+    # Nóminas exclusivas de Incubadora: su detalle trae los chips pagados.
+    for nomina in db.query(models.NominaIncubadora).all():
+        for item in (nomina.datos or []):
+            if uid not in (item.get("usuario_ids") or []):
+                continue
+            lineas = [
+                {
+                    "id": d.get("chip_id"),
+                    "fecha": d.get("fecha_venta"),
+                    "numero_telefono": d.get("numero_telefono"),
+                    "tipo_chip": d.get("tipo_chip"),
+                    "comision": round(float(d.get("comision") or 0), 2),
+                    "incubadora": True,
+                }
+                for d in item.get("detalle", [])
+            ]
+            grupos[f"inc-{nomina.id}"] = {
+                "nomina_id": f"inc-{nomina.id}",
+                "etiqueta": nomina.etiqueta,
+                "fecha": _fecha_mx(nomina.creado_en),
+                "periodo": None,
+                "total_pagado": round(float(item.get("pago_total", 0) or 0), 2),
+                "chips_congelados": 0,
+                "chips": lineas,
+                "_orden": nomina.creado_en,
+            }
+
+    resultado = sorted(grupos.values(), key=lambda g: g["_orden"], reverse=True)
+    for g in resultado:
+        del g["_orden"]
+        g["chips"].sort(key=lambda c: (c["fecha"] or "", c["numero_telefono"] or ""), reverse=True)
+        g["total_chips"] = len(g["chips"])
+        g["suma_chips"] = round(sum(c["comision"] for c in g["chips"]), 2)
+        # False: la nómina se editó a mano, el chip cambió después o no guardó periodo.
+        g["cuadra"] = abs(g["suma_chips"] - g["total_pagado"]) < 0.01
+    return resultado
