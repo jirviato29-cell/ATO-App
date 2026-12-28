@@ -6,16 +6,20 @@ aquí solo se escribe encima. Si cambian el formato hay que cambiar la plantilla
 import io
 import os
 
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
 
 CARPETA = os.path.join(os.path.dirname(__file__), "static", "formatos_cad")
 FUENTE = "Helvetica"
+MARGEN = 20   # 7 mm: lo que casi cualquier impresora alcanza a pintar
+# Marco del recibo en la plantilla (izquierda, derecha, arriba). El Excel deja 3 cm vacíos a la izquierda.
+MARCO_RECIBO = (94.7, 588.3, 37.4)
 
 
-def _escribir(plantilla: str, textos: list) -> bytes:
-    """textos: (texto, x, y desde arriba, tamaño, ancho máximo, alineación). Si no cabe, achica la letra."""
+def _escribir(plantilla: str, textos: list, marco: tuple = ()) -> bytes:
+    """textos: (texto, x, y desde arriba, tamaño, ancho máximo, alineación). Si no cabe, achica la letra.
+    marco: si viene, se agranda parejo hasta llenar el ancho de la hoja."""
     salida = PdfWriter(clone_from=os.path.join(CARPETA, plantilla))
     pagina = salida.pages[0]
     ancho, alto = float(pagina.mediabox.width), float(pagina.mediabox.height)
@@ -31,6 +35,11 @@ def _escribir(plantilla: str, textos: list) -> bytes:
     c.save()
     capa.seek(0)
     pagina.merge_page(PdfReader(capa).pages[0])
+    if marco:
+        izquierda, derecha, arriba = marco
+        escala = (ancho - 2 * MARGEN) / (derecha - izquierda)
+        pagina.add_transformation(
+            Transformation().translate(-izquierda, -(alto - arriba)).scale(escala).translate(MARGEN, alto - MARGEN))
     # Tamaño real: que el visor no lo encoja con "ajustar a la página" al imprimir
     preferencias = salida.create_viewer_preferences()
     preferencias.print_scaling = "/None"
@@ -77,4 +86,4 @@ def recibo_equipo(d: dict, observacion: str) -> bytes:
         (precio, 567.7, 270.5, 7.6, 52, "der"),
         (precio, 567.7, 426.7, 7.6, 52, "der"),
         (observacion, 114, 427.2, 5.3, 350, "izq"),
-    ])
+    ], MARCO_RECIBO)
