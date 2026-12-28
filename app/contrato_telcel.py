@@ -10,7 +10,7 @@ from typing import List, Optional
 
 import pdfplumber
 
-VERSION = 1          # subirlo obliga a volver a leer los contratos ya guardados
+VERSION = 2          # subirlo obliga a volver a leer los contratos ya guardados
 COLUMNA = 306        # la carátula y el anexo van a dos columnas
 HOJAS_CON_EQUIPO = 20
 
@@ -63,6 +63,46 @@ def _valor(renglones: List[dict], etiqueta: str, hasta: str = "", sigue: bool = 
     return ""
 
 
+def _sin_dobles(chars: List[dict]) -> List[dict]:
+    """Algunos PDF pintan cada letra negrita dos veces, una sobre otra."""
+    vistas, salida = set(), []
+    for c in chars:
+        clave = (c["text"], round(c["x0"]), round(c["bottom"]))
+        if clave not in vistas:
+            vistas.add(clave)
+            salida.append(c)
+    return salida
+
+
+def _equipo(chars: List[dict]) -> Optional[dict]:
+    """Marca, modelo e IMEI de la hoja del Anexo 1 (columna derecha). None si no es esa hoja.
+    Parte del IMEI (15 números seguidos) y toma el modelo y la marca de los renglones de arriba,
+    así no depende del título de la hoja ni de que las etiquetas se puedan leer."""
+    derecha = _renglones(_sin_dobles([c for c in chars if c["x0"] >= COLUMNA]))
+    fila = next((r for r in derecha if re.search(r"(?<!\d)\d{15}(?!\d)", r["texto"])
+                 and "serie" not in r["texto"].lower()), None)
+    if fila is None:
+        return None
+
+    def dato(etiqueta: str, distancia: float) -> str:
+        valor = _valor(derecha, etiqueta, sigue=True)
+        if valor:
+            return valor
+        # Etiqueta ilegible: el renglón a esa distancia arriba del IMEI, sin lo que no sea dato
+        r = next((r for r in derecha if abs(fila["y"] - r["y"] - distancia) <= 6), None)
+        if r is None:
+            return ""
+        letras = [c for c in r["letras"] if not c["text"].startswith("(cid")]
+        dos_puntos = max((i for i, c in enumerate(letras) if c["text"] == ":"), default=-1)
+        return _unir(letras[dos_puntos + 1:]).strip("_ ")
+
+    return {
+        "imei": re.search(r"(?<!\d)\d{15}(?!\d)", fila["texto"]).group(0),
+        "marca": dato("Marca:", 58),
+        "modelo": dato("Modelo:", 29),
+    }
+
+
 def _busca(patron: str, texto: str) -> str:
     m = re.search(patron, texto)
     return m.group(1) if m else ""
@@ -105,7 +145,7 @@ def leer_contrato(contenido: bytes) -> dict:
     try:
         with pdfplumber.open(io.BytesIO(contenido)) as pdf:
             hojas = len(pdf.pages)
-            letras = pdf.pages[0].chars
+            letras = _sin_dobles(pdf.pages[0].chars)
             if len(letras) < 200:
                 return {**base, "error": "El contrato viene escaneado o en foto; se necesita el PDF original de Telcel"}
             todo = _renglones(letras)
@@ -118,18 +158,20 @@ def leer_contrato(contenido: bytes) -> dict:
             izq = izq[inicio:]
 
             # Las hojas del equipo son la 12 y la 18; si no, se buscan en las demás
-            acuerdo = anexo = None
+            acuerdo = equipo = None
+            hojas_vistas = {}
             orden = [i for i in (11, 17) if i < hojas] + [i for i in range(10, hojas) if i not in (11, 17)]
             for i in orden:
-                if acuerdo is not None and anexo is not None:
+                if acuerdo is not None and equipo is not None:
                     break
                 pagina = pdf.pages[i]
-                rs = _renglones(pagina.chars)
+                rs = _renglones(_sin_dobles(pagina.chars))
                 junto = "\n".join(r["texto"] for r in rs[:12])
-                if acuerdo is None and "CARÁTULADELACUERDODEEQUIPO" in junto:
+                hojas_vistas[i + 1] = [len(pagina.chars), len(pagina.images), junto[:40]]
+                if acuerdo is None and "CARATULADELACUERDODEEQUIPO" in sin_acentos(junto).upper():
                     acuerdo = rs
-                elif anexo is None and "Anexo1-Información" in junto:
-                    anexo = _renglones([c for c in pagina.chars if c["x0"] >= COLUMNA])
+                else:
+                    equipo = equipo or _equipo(pagina.chars)
                 pagina.close()
     except Exception as e:  # PDF dañado o con contraseña
         return {**base, "error": "No se pudo abrir el PDF del contrato", "detalle": type(e).__name__}
@@ -140,8 +182,13 @@ def leer_contrato(contenido: bytes) -> dict:
         precio = _busca(r"\$([\d,]+\.\d{2})", r["texto"])
         if precio:
             break
+    equipo = equipo or {"imei": "", "marca": "", "modelo": ""}
+    # Contrato largo sin IMEI: se guarda cómo venía cada hoja, para saber por qué no se leyó
+    pista = {"hojas_vistas": hojas_vistas} if hojas >= HOJAS_CON_EQUIPO and not equipo["imei"] else {}
     return {
         **base,
+        **equipo,
+        **pista,
         "hojas": hojas,
         "linea": _busca(r"No\.deLínea\D*(\d{10})", corrido),
         "cuenta": _busca(r"No\.deCuenta:\D*(\d{6,})", corrido),
@@ -154,9 +201,6 @@ def leer_contrato(contenido: bytes) -> dict:
         "cp": _valor(izq, "CódigoPostal:"),
         "colonia": _valor(izq, "Colonia:"),
         "plan": _valor(todo, "PlanTarifario:", "|Renta"),
-        "marca": _valor(anexo or [], "Marca:", sigue=True),
-        "modelo": _valor(anexo or [], "Modelo:", sigue=True),
-        "imei": re.sub(r"\D", "", _valor(anexo or [], "IMEI:")),
         "precio": float(precio.replace(",", "")) if precio else None,
     }
 
@@ -179,12 +223,17 @@ def _tramite_contrato(orden: str) -> str:
     return ""
 
 
+def con_equipo(datos: dict) -> bool:
+    """Regla de Josué: los contratos con equipo son de 21 hojas; los demás, de unas 14."""
+    return bool(datos.get("imei")) or datos.get("hojas", 0) >= HOJAS_CON_EQUIPO
+
+
 def observacion(datos: dict, categoria: Optional[str]) -> str:
     """Ej. LINEA NUEVA CON EQUIPO, MIGRACION E-SIM SIN EQUIPO."""
     sistema = _tramite_sistema(categoria)
     tramite = sistema if sistema == "RENOVACION" else (_tramite_contrato(datos.get("orden", "")) or sistema)
     esim = "E-SIM" if "SIM" in (categoria or "").upper() else ""
-    equipo = "CON EQUIPO" if datos.get("imei") else "SIN EQUIPO"
+    equipo = "CON EQUIPO" if con_equipo(datos) else "SIN EQUIPO"
     return " ".join(p for p in (tramite, esim, equipo) if p)
 
 
@@ -200,17 +249,19 @@ def avisos(datos: dict, plan) -> List[str]:
     imei = datos.get("imei")
     if imei and numeros(plan["imei"]) != imei:
         lista.append(f"El IMEI del contrato ({imei}) no coincide con el del sistema ({plan['imei'] or 'vacío'})")
-    if not imei and numeros(plan["imei"]):
-        lista.append("El plan se registró con equipo, pero el contrato no trae IMEI")
-    if not imei and datos.get("hojas", 0) >= HOJAS_CON_EQUIPO:
-        lista.append(f"El contrato tiene {datos['hojas']} hojas, como los que llevan equipo, pero no trae IMEI")
+    if not imei and con_equipo(datos):
+        lista.append("No se pudo leer el IMEI del contrato" + (
+            f"; en el recibo se pone el del sistema ({plan['imei']}). Compáralo con el contrato"
+            if numeros(plan["imei"]) else ""))
+    elif not imei and numeros(plan["imei"]):
+        lista.append(f"El plan se registró con equipo, pero el contrato es de {datos.get('hojas')} hojas, sin equipo")
     contrato, sistema = _tramite_contrato(datos.get("orden", "")), _tramite_sistema(plan["categoria"])
     if not contrato and not sistema:
         lista.append("No se reconoció el trámite: revisa Observaciones")
     elif contrato and sistema and contrato != sistema:
         lista.append(f"El contrato es {contrato} y en el sistema se registró {sistema}")
     pedidos = [("nombre", "nombre"), ("linea", "línea"), ("cuenta", "cuenta")]
-    if imei:
+    if con_equipo(datos):
         pedidos += [("rfc", "RFC"), ("calle", "domicilio"), ("plan", "plan"), ("marca", "marca"),
                     ("modelo", "modelo"), ("precio", "precio")]
     faltan = [n for c, n in pedidos if not datos.get(c)]

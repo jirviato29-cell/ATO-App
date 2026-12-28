@@ -255,7 +255,7 @@ def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo
                 "error": None,
                 "nombre": datos["nombre"],
                 "observacion": contrato_telcel.observacion(datos, p["categoria"]),
-                "con_equipo": bool(datos["imei"]),
+                "con_equipo": contrato_telcel.con_equipo(datos),
                 "avisos": contrato_telcel.avisos(datos, p),
             }
 
@@ -283,7 +283,7 @@ def formato(
 ):
     """PDF listo para imprimir, llenado con los datos del contrato."""
     doc = db.execute(text("""
-        SELECT d.id, d.ruta, d.datos, p.categoria FROM planes_documentos d
+        SELECT d.id, d.ruta, d.datos, p.categoria, p.imei FROM planes_documentos d
         JOIN planes_tarifarios p ON p.id = d.plan_id
         WHERE d.plan_id = :p AND d.tipo = 'contrato'
     """), {"p": plan_id}).mappings().first()
@@ -294,10 +294,11 @@ def formato(
         raise HTTPException(status_code=502, detail="No se pudo abrir el contrato, intenta de nuevo")
     if datos.get("error"):
         raise HTTPException(status_code=400, detail=datos["error"])
-    if cual == "recibo" and not datos["imei"]:
+    if cual == "recibo" and not contrato_telcel.con_equipo(datos):
         raise HTTPException(status_code=400, detail="Este plan es sin equipo: no lleva recibo")
     hacer = formatos_cad.recibo_equipo if cual == "recibo" else formatos_cad.recepcion_expedientes
-    pdf = hacer(datos, contrato_telcel.observacion(datos, doc["categoria"]))
+    pdf = hacer({**datos, "imei": datos["imei"] or doc["imei"] or ""},
+                contrato_telcel.observacion(datos, doc["categoria"]))
     return Response(content=pdf, media_type="application/pdf", headers={"Cache-Control": "no-store"})
 
 
