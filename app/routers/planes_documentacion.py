@@ -199,6 +199,54 @@ def resumen(db: Session = Depends(get_db), usuario: models.Usuario = Depends(sol
     }
 
 
+def _etapa(p, buenos: int, regresados: int) -> tuple:
+    """Dónde va el plan: 1 recepción, 2 revisión, 3 CAD y Telcel, 4 listo para pagar. Regresa (etapa, qué sigue).
+    El proceso arranca cuando están los 4 documentos en el sistema Y entregados en físico."""
+    if p["contrato_listo"]:
+        return 4, "Tu plan ya está listo para pagar"
+    if not p["fecha"] or p["fecha"] < models.DOCUMENTACION_DESDE:
+        return 1, "Contrato pendiente en administración"   # anterior a DOCUMENTACIÓN: no se suben archivos
+    if regresados:
+        return 1, "Te regresaron un documento: vuelve a subirlo en Documentos"
+    if buenos < len(DOCUMENTOS):
+        return 1, f"Te faltan {len(DOCUMENTOS) - buenos} de {len(DOCUMENTOS)} documentos por subir"
+    if not p["fisico_at"]:
+        return 1, "Falta que entregues los papeles en físico"
+    if not p["documentos_at"]:
+        return 2, "Administración está revisando tus documentos"
+    return 3, "En el CAD: falta que Telcel lo selle y lo reciba"
+
+
+@router.get("/estatus")
+def estatus(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo_quien_usa)):
+    """Estatus del plan: los planes de quien pregunta que faltan de pagar, con su etapa, y los ya pagados."""
+    planes = db.execute(text(f"""
+        SELECT p.id, p.fecha, p.linea, p.cuenta, p.clasificacion, p.categoria, p.tipo_plan, p.fecha_pago,
+               COALESCE(p.pagado, false) AS pagado, COALESCE(p.contrato_listo, false) AS contrato_listo,
+               k.documentos_at, k.fisico_at,
+               COUNT(d.id) FILTER (WHERE d.motivo_rechazo IS NULL) AS buenos,
+               COUNT(d.id) FILTER (WHERE d.motivo_rechazo IS NOT NULL) AS regresados
+        FROM planes_tarifarios p
+        LEFT JOIN usuarios u ON u.id = p.empleado_id
+        LEFT JOIN planes_palomitas k ON k.plan_id = p.id
+        LEFT JOIN planes_documentos d ON d.plan_id = p.id
+        WHERE {_CLAVE_SQL} = :clave
+        GROUP BY p.id, k.plan_id
+        ORDER BY p.id DESC
+    """), {"clave": clave_de(usuario)}).mappings().all()
+    comunes = ("id", "fecha", "linea", "cuenta", "clasificacion", "categoria", "tipo_plan")
+    en_proceso, pagados = [], []
+    for p in planes:
+        fila = {c: p[c] for c in comunes}
+        if p["pagado"]:
+            pagados.append({**fila, "fecha_pago": p["fecha_pago"]})
+        else:
+            etapa, detalle = _etapa(p, p["buenos"], p["regresados"])
+            en_proceso.append({**fila, "etapa": etapa, "detalle": detalle})
+    pagados.sort(key=lambda f: (f["fecha_pago"] is not None, f["fecha_pago"], f["id"]), reverse=True)
+    return {"en_proceso": en_proceso, "pagados": pagados}
+
+
 @router.get("")
 def listar(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo_quien_usa)):
     """Planes sin revisar (admin: todos; vendedor: los suyos). Al vendedor también
