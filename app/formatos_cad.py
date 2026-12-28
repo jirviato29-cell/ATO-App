@@ -31,6 +31,10 @@ def _escribir(plantilla: str, textos: list) -> bytes:
     c.save()
     capa.seek(0)
     pagina.merge_page(PdfReader(capa).pages[0])
+    # Tamaño real: que el visor no lo encoja con "ajustar a la página" al imprimir
+    preferencias = salida.create_viewer_preferences()
+    preferencias.print_scaling = "/None"
+    preferencias.pick_tray_by_pdfsize = True
     final = io.BytesIO()
     salida.write(final)
     return final.getvalue()
