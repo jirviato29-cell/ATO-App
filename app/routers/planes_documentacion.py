@@ -202,10 +202,13 @@ def resumen(db: Session = Depends(get_db), usuario: models.Usuario = Depends(sol
 def _etapa(p, buenos: int, regresados: int) -> tuple:
     """Dónde va el plan: 1 recepción, 2 revisión, 3 CAD y Telcel, 4 listo para pagar. Regresa (etapa, qué sigue).
     El proceso arranca cuando están los 4 documentos en el sistema Y entregados en físico."""
+    if not p["fecha"] or p["fecha"] < models.DOCUMENTACION_DESDE:
+        # Anterior a DOCUMENTACIÓN: sin archivos ni palomitas. Ahí LISTO quiere decir entregado al CAD, no por pagar.
+        if p["contrato_listo"]:
+            return 3, "Entregado al CAD, en revisión de Telcel"
+        return 1, "Contrato pendiente en administración"
     if p["contrato_listo"]:
         return 4, "Tu plan ya está listo para pagar"
-    if not p["fecha"] or p["fecha"] < models.DOCUMENTACION_DESDE:
-        return 1, "Contrato pendiente en administración"   # anterior a DOCUMENTACIÓN: no se suben archivos
     if regresados:
         return 1, "Te regresaron un documento: vuelve a subirlo en Documentos"
     if buenos < len(DOCUMENTOS):
