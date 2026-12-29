@@ -1146,3 +1146,22 @@ class RecargaPago(BaseManual):
     canal = Column(Text, nullable=False)  # telcel / yovoy / mayoreo
     monto = Column(Numeric(12, 2), nullable=False)
     creado_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class HoraManualAsistencia(BaseManual):
+    # Horas corregidas a mano en Acumulado semanal (migrations/013_horas_manuales_asistencia.sql).
+    # No modifica `asistencia`. Cada cambio es un renglón nuevo; el anterior queda anulado (historial).
+    __tablename__ = "horas_manuales_asistencia"
+
+    id = Column(Integer, primary_key=True)
+    clave = Column(Text, nullable=False)  # UPPER(TRIM(nombre_englobado)) o username
+    usuario_id = Column(Integer, nullable=False)
+    fecha = Column(Date, nullable=False)
+    entrada = Column(Time, nullable=False)
+    salida = Column(Time, nullable=False)
+    minutos_comida = Column(Integer, nullable=False, default=0)
+    nota = Column(Text)
+    creado_por = Column(Integer)
+    creado_at = Column(DateTime(timezone=True), server_default=func.now())
+    anulado_por = Column(Integer)
+    anulado_at = Column(DateTime(timezone=True))

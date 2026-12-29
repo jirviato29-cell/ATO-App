@@ -1249,6 +1249,22 @@ class DiaResumen(BaseModel):
     dentro_de_zona_regreso_comida: Optional[bool] = None
 
 
+class HoraManualDia(BaseModel):
+    entrada: str  # "HH:MM"
+    salida: str
+    minutos_comida: int = 0
+    nota: Optional[str] = None
+
+
+class HoraManualGuardar(BaseModel):
+    usuario_id: int
+    fecha: date
+    entrada: time
+    salida: time
+    minutos_comida: int = 0
+    nota: Optional[str] = None
+
+
 class EmpleadoAcumuladoSemanal(BaseModel):
     usuario_id: int
     username: str
@@ -1265,6 +1281,8 @@ class EmpleadoAcumuladoSemanal(BaseModel):
     # Dias del ciclo con vacaciones o dia extra (tomada/autorizada) de su nombre_englobado:
     # {"YYYY-MM-DD": "vacaciones" | "dia_extra"}. Lo usa Acumulado semanal para justificar.
     vacaciones: Dict[str, str] = {}
+    # Horas corregidas a mano vigentes, por fecha. Solo las aplica Acumulado semanal.
+    manuales: Dict[str, HoraManualDia] = {}
 
 
 class JornadaUpsert(BaseModel):

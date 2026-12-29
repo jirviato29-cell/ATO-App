@@ -561,6 +561,20 @@ def _vacaciones_del_ciclo(db: Session, claves, lunes: date, domingo: date) -> Di
     return salida
 
 
+def _clave_persona(usuario) -> str:
+    """Persona = nombre_englobado (UPPER/TRIM); sin él, su username."""
+    return ((usuario.nombre_englobado or "").strip() or (usuario.username or "").strip()).upper()
+
+
+def _hora_manual_dict(m) -> dict:
+    return {
+        "entrada": m.entrada.strftime("%H:%M"),
+        "salida": m.salida.strftime("%H:%M"),
+        "minutos_comida": m.minutos_comida or 0,
+        "nota": m.nota,
+    }
+
+
 @router.get("/acumulado-semanal", response_model=List[schemas.EmpleadoAcumuladoSemanal])
 def acumulado_semanal(
     ciclo: date = Query(...),
@@ -638,6 +652,16 @@ def acumulado_semanal(
         # Solo se informan: el frontend (Acumulado semanal) decide como justificar cada dia.
         vacaciones_por_grupo = _vacaciones_del_ciclo(db, grupos.keys(), lunes, domingo)
 
+        # ── Horas corregidas a mano (vigentes), por persona ──
+        # Solo se informan aparte: dias y total_horas siguen siendo las checadas reales.
+        manuales_por_clave: Dict[str, Dict[str, dict]] = {}
+        for m in db.query(models.HoraManualAsistencia).filter(
+            models.HoraManualAsistencia.fecha >= lunes,
+            models.HoraManualAsistencia.fecha <= domingo,
+            models.HoraManualAsistencia.anulado_at.is_(None),
+        ).all():
+            manuales_por_clave.setdefault(m.clave, {})[m.fecha.isoformat()] = _hora_manual_dict(m)
+
         resultado = []
         for emp in empleados:
             dias_emp = por_username.get(emp.username, {})
@@ -686,6 +710,7 @@ def acumulado_semanal(
                 descansos=sorted(descansos_por_grupo.get(grupo_de.get(emp.id, ""), set())),
                 rol=getattr(emp.rol, "value", emp.rol),
                 vacaciones=vacaciones_por_grupo.get(grupo_de.get(emp.id, ""), {}),
+                manuales=manuales_por_clave.get(_clave_persona(emp), {}),
             ))
 
         return resultado
@@ -697,6 +722,78 @@ def acumulado_semanal(
             status_code=500,
             detail=f"{type(e).__name__}: {str(e)} | {traceback.format_exc()}",
         )
+
+
+def _anular_hora_manual(db: Session, clave: str, fecha: date, admin_id: int) -> int:
+    """Marca como anulada la correccion vigente de esa persona y dia. No borra: deja historial."""
+    return db.query(models.HoraManualAsistencia).filter(
+        models.HoraManualAsistencia.clave == clave,
+        models.HoraManualAsistencia.fecha == fecha,
+        models.HoraManualAsistencia.anulado_at.is_(None),
+    ).update({"anulado_at": datetime.now(ZONA), "anulado_por": admin_id}, synchronize_session=False)
+
+
+@router.put("/horas-manuales")
+def guardar_horas_manuales(
+    body: schemas.HoraManualGuardar,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user),
+):
+    """Corrige las horas de un dia en Acumulado semanal. No toca la tabla asistencia."""
+    if current_user.rol not in ("admin", "direccion"):
+        raise HTTPException(403, "Solo admin y dirección")
+    if body.fecha > datetime.now(ZONA).date():
+        raise HTTPException(400, "No se pueden capturar horas de un día que todavía no llega")
+    # La pantalla trabaja en HH:MM; se ignoran segundos y zona
+    entrada = body.entrada.replace(second=0, microsecond=0, tzinfo=None)
+    salida = body.salida.replace(second=0, microsecond=0, tzinfo=None)
+    minutos = (salida.hour * 60 + salida.minute) - (entrada.hour * 60 + entrada.minute)
+    if minutos <= 0:
+        raise HTTPException(400, "La salida debe ser después de la entrada")
+    if body.minutos_comida < 0 or body.minutos_comida >= minutos:
+        raise HTTPException(400, "Los minutos de comida no son válidos")
+
+    usuario = db.query(models.Usuario).filter(models.Usuario.id == body.usuario_id).first()
+    if not usuario:
+        raise HTTPException(404, "Usuario no encontrado")
+
+    clave = _clave_persona(usuario)
+    try:
+        _anular_hora_manual(db, clave, body.fecha, current_user.id)
+        nueva = models.HoraManualAsistencia(
+            clave=clave,
+            usuario_id=usuario.id,
+            fecha=body.fecha,
+            entrada=entrada,
+            salida=salida,
+            minutos_comida=body.minutos_comida,
+            nota=(body.nota or "").strip() or None,
+            creado_por=current_user.id,
+        )
+        db.add(nueva)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return _hora_manual_dict(nueva)
+
+
+@router.delete("/horas-manuales")
+def quitar_horas_manuales(
+    usuario_id: int,
+    fecha: date,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user),
+):
+    """Quita la correccion: el dia vuelve a sus checadas originales."""
+    if current_user.rol not in ("admin", "direccion"):
+        raise HTTPException(403, "Solo admin y dirección")
+    usuario = db.query(models.Usuario).filter(models.Usuario.id == usuario_id).first()
+    if not usuario:
+        raise HTTPException(404, "Usuario no encontrado")
+    quitadas = _anular_hora_manual(db, _clave_persona(usuario), fecha, current_user.id)
+    db.commit()
+    return {"ok": True, "quitadas": quitadas}
 
 
 @router.put("/jornada")
