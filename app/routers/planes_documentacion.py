@@ -37,6 +37,7 @@ log = logging.getLogger("uvicorn.error")
 BUCKET = "planes-documentos"
 ARCHIVO_MAXIMO = 10 * 1024 * 1024
 URL_FIRMADA_SEGUNDOS = 3600
+DIAS_EN_META = 7       # días que un plan marcado PAGADO se ve en la meta antes de bajar a PLANES PAGADOS
 LISTOS_VISIBLES = 20   # planes ya listos que se le siguen mostrando a quien vendió
 
 DOCUMENTOS = {
@@ -201,14 +202,17 @@ def resumen(db: Session = Depends(get_db), usuario: models.Usuario = Depends(sol
 
 def _etapa(p, buenos: int, regresados: int) -> tuple:
     """Dónde va el plan: 1 recepción, 2 revisión, 3 CAD y Telcel, 4 listo para pagar. Regresa (etapa, qué sigue).
+    A la 4 solo se llega cuando administración lo marca PAGADO (entra en la nómina); LISTO sin pagar se queda en la 3.
     El proceso arranca cuando están los 4 documentos en el sistema Y entregados en físico."""
+    if p["pagado"]:
+        return 4, "Tu plan se paga en esta nómina"
     if not p["fecha"] or p["fecha"] < models.DOCUMENTACION_DESDE:
         # Anterior a DOCUMENTACIÓN: sin archivos ni palomitas. Ahí PENDIENTE es en revisión y LISTO es entregado al CAD.
         if p["contrato_listo"]:
             return 3, "Entregado al CAD, en revisión de Telcel"
         return 2, "Administración está revisando tus documentos"
     if p["contrato_listo"]:
-        return 4, "Tu plan ya está listo para pagar"
+        return 3, "Entregado al CAD, en revisión de Telcel"
     if regresados:
         return 1, "Te regresaron un documento: vuelve a subirlo en Documentos"
     if buenos < len(DOCUMENTOS):
@@ -222,10 +226,14 @@ def _etapa(p, buenos: int, regresados: int) -> tuple:
 
 @router.get("/estatus")
 def estatus(db: Session = Depends(get_db), usuario: models.Usuario = Depends(solo_quien_usa)):
-    """Estatus del plan: los planes de quien pregunta que faltan de pagar, con su etapa, y los ya pagados."""
+    """Estatus del plan: los planes de quien pregunta en proceso, con su etapa, y los ya pagados.
+    Los marcados PAGADO se quedan en la meta DIAS_EN_META días y luego bajan a pagados."""
     planes = db.execute(text(f"""
         SELECT p.id, p.fecha, p.linea, p.cuenta, p.clasificacion, p.categoria, p.tipo_plan, p.fecha_pago,
                COALESCE(p.pagado, false) AS pagado, COALESCE(p.contrato_listo, false) AS contrato_listo,
+               -- fecha_pago se guarda en UTC sin zona
+               COALESCE((p.fecha_pago AT TIME ZONE 'UTC' AT TIME ZONE 'America/Mexico_City')::date
+                        > (NOW() AT TIME ZONE 'America/Mexico_City')::date - :dias, false) AS en_nomina,
                k.documentos_at, k.fisico_at,
                COUNT(d.id) FILTER (WHERE d.motivo_rechazo IS NULL) AS buenos,
                COUNT(d.id) FILTER (WHERE d.motivo_rechazo IS NOT NULL) AS regresados
@@ -236,12 +244,12 @@ def estatus(db: Session = Depends(get_db), usuario: models.Usuario = Depends(sol
         WHERE {_CLAVE_SQL} = :clave
         GROUP BY p.id, k.plan_id
         ORDER BY p.id DESC
-    """), {"clave": clave_de(usuario)}).mappings().all()
+    """), {"clave": clave_de(usuario), "dias": DIAS_EN_META}).mappings().all()
     comunes = ("id", "fecha", "linea", "cuenta", "clasificacion", "categoria", "tipo_plan")
     en_proceso, pagados = [], []
     for p in planes:
         fila = {c: p[c] for c in comunes}
-        if p["pagado"]:
+        if p["pagado"] and not p["en_nomina"]:
             pagados.append({**fila, "fecha_pago": p["fecha_pago"]})
         else:
             etapa, detalle = _etapa(p, p["buenos"], p["regresados"])
