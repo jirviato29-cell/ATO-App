@@ -1,3 +1,4 @@
+import re
 import datetime
 import pandas as pd
 import os
@@ -364,35 +365,92 @@ def catalogo_productos(
 
 
 
-def _chips_de_paquetes(db: Session, paquetes: list[str], bloquear: bool = False):
-    """Chips de los paquetes pedidos, validando que existan y sigan en bodega.
+# Chips de promoción: se entregan sueltos, no en paquetes de 10. Su paquete
+# es 'PR' y se piden por clave (PR-5) o por rango (PR-1 AL 3).
+PAQUETE_SUELTOS = "PR"
+_RE_CLAVE_RANGO = re.compile(r"^([A-Z]+[0-9]*)-([0-9]+)(?:\s+AL\s+(?:\1-)?([0-9]+))?$")
 
+
+def _expandir_seleccion_chips(texto: str) -> list[str]:
+    """Convierte lo que escribe el admin en paquetes y/o claves.
+
+    "A1" -> ["A1"] (paquete completo); "PR-5" -> ["PR-5"];
+    "PR-1 AL 3" o "PR-1 AL PR-3" -> ["PR-1", "PR-2", "PR-3"].
+    """
+    t = " ".join((texto or "").strip().upper().split())
+    if not t:
+        raise HTTPException(status_code=400, detail="Escribe el paquete de chips")
+    m = _RE_CLAVE_RANGO.match(t)
+    if not m:
+        if t == PAQUETE_SUELTOS:
+            raise HTTPException(
+                status_code=400,
+                detail="Los chips PR se surten por clave, ej. PR-5 o PR-1 AL 3",
+            )
+        return [t]
+    pref, ini, fin = m.group(1), int(m.group(2)), m.group(3)
+    if fin is None:
+        return [f"{pref}-{ini}"]
+    fin = int(fin)
+    if fin < ini:
+        ini, fin = fin, ini
+    if fin - ini >= 100:
+        raise HTTPException(status_code=400, detail="El rango es demasiado grande")
+    return [f"{pref}-{i}" for i in range(ini, fin + 1)]
+
+
+def _chips_de_paquetes(db: Session, paquetes: list[str], bloquear: bool = False):
+    """Chips de los paquetes o claves pedidos, validando que existan y sigan en bodega.
+
+    Cada elemento es un paquete completo (A1) o una clave suelta (PR-5).
     Con bloquear=True toma FOR UPDATE de las filas para que nadie más las
     surta o venda antes del commit de la entrada.
     """
-    sql = """
+    if PAQUETE_SUELTOS in paquetes:
+        raise HTTPException(
+            status_code=400,
+            detail="Los chips PR se surten por clave, ej. PR-5 o PR-1 AL 3",
+        )
+    claves = [p for p in paquetes if "-" in p]
+    solo_paquetes = [p for p in paquetes if "-" not in p]
+
+    condiciones = []
+    params: dict = {}
+    if solo_paquetes:
+        condiciones.append("UPPER(TRIM(c.paquete)) IN :paquetes")
+        params["paquetes"] = solo_paquetes
+    if claves:
+        condiciones.append("UPPER(TRIM(c.clave)) IN :claves")
+        params["claves"] = claves
+    if not condiciones:
+        return []
+
+    sql = f"""
         SELECT c.id, c.clave, c.numero, c.iccid, c.estatus, c.posicion,
                UPPER(TRIM(c.paquete)) AS paquete, c.modulo_id, m.nombre AS modulo_nombre
         FROM inventario_chips c
         LEFT JOIN modulos m ON m.id = c.modulo_id
-        WHERE UPPER(TRIM(c.paquete)) IN :paquetes
+        WHERE {" OR ".join(condiciones)}
         ORDER BY UPPER(TRIM(c.paquete)), c.posicion
     """
     if bloquear:
         sql += " FOR UPDATE OF c"
-    rows = db.execute(
-        text(sql).bindparams(bindparam("paquetes", expanding=True)),
-        {"paquetes": paquetes},
-    ).mappings().all()
+    stmt = text(sql)
+    if solo_paquetes:
+        stmt = stmt.bindparams(bindparam("paquetes", expanding=True))
+    if claves:
+        stmt = stmt.bindparams(bindparam("claves", expanding=True))
+    rows = db.execute(stmt, params).mappings().all()
 
-    encontrados = {r["paquete"] for r in rows}
-    faltantes = [p for p in paquetes if p not in encontrados]
+    paquetes_encontrados = {r["paquete"] for r in rows}
+    claves_encontradas = {(r["clave"] or "").strip().upper() for r in rows}
+    faltantes = [p for p in solo_paquetes if p not in paquetes_encontrados]
+    faltantes += [c for c in claves if c not in claves_encontradas]
     if faltantes:
         raise HTTPException(
             status_code=404,
-            detail=f"El paquete {', '.join(faltantes)} no existe",
+            detail=f"No existe: {', '.join(faltantes)}",
         )
-
     no_disponibles = [r for r in rows if r["estatus"] != "en_bodega"]
     if no_disponibles:
         lista = ", ".join(
@@ -414,14 +472,14 @@ def buscar_paquete_chips(
         verificar_rol_requerido([models.RolEnum.admin])
     ),
 ):
-    paquete = paquete.strip().upper()
-    if not paquete:
-        raise HTTPException(status_code=400, detail="Escribe el paquete de chips")
-    rows = _chips_de_paquetes(db, [paquete])
+    seleccion = _expandir_seleccion_chips(paquete)
+    rows = _chips_de_paquetes(db, seleccion)
     return {
-        "paquete": paquete,
+        "paquete": " ".join(paquete.strip().upper().split()),
         "chips": [
             {
+                # grupo = lo que se manda al guardar: el paquete completo o la clave suelta
+                "grupo": r["clave"] if "-" in seleccion[0] else r["paquete"],
                 "clave": r["clave"],
                 "numero": r["numero"],
                 "iccid": r["iccid"],
